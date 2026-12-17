@@ -46,19 +46,6 @@ def _routed(pool):
 
 @pytest.fixture
 def make_xqa_backend(monkeypatch):
-    def parent_init(self, model_runner, *args, **kwargs):
-        self.req_to_token_pool = model_runner.req_to_token_pool
-        self.max_kv_len = model_runner.req_to_token_pool.row_width
-        self.kv_cache_quant_method = SimpleNamespace(
-            resolve_attention_access=lambda *args: SimpleNamespace(
-                kind=trtllm_mha_backend.KVCacheAttentionAccessKind.PLAIN
-            )
-        )
-        self.runner_ids = SimpleNamespace(is_fused_draft=False)
-
-    monkeypatch.setattr(
-        trtllm_mha_backend.FlashInferAttnBackend, "__init__", parent_init
-    )
     monkeypatch.setattr(
         trtllm_mha_backend, "resolve_window_kv_pool", lambda *args: None
     )
@@ -95,6 +82,15 @@ def make_xqa_backend(monkeypatch):
             dtype=torch.bfloat16,
             page_size=32,
             req_to_token_pool=SimpleNamespace(size=4, row_width=128, req_to_token=None),
+            token_to_kv_pool=SimpleNamespace(
+                get_kv_cache_quant_method=lambda: SimpleNamespace(
+                    resolve_attention_access=lambda *args: SimpleNamespace(
+                        kind=trtllm_mha_backend.KVCacheAttentionAccessKind.PLAIN
+                    )
+                )
+            ),
+            runner_ids=SimpleNamespace(is_fused_draft=False, is_translating=False),
+            sliding_window_size=None,
             device="cpu",
             max_running_requests=4,
             model=SimpleNamespace(modules=lambda: []),
