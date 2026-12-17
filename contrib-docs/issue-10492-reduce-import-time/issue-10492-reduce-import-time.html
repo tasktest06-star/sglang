@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reducing the time to import sglang (issue #10492)</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff; --fg: #1b1f23; --muted: #57606a; --rule: #d8dee4;
+  --codebg: #f6f8fa; --accent: #0969da; --thbg: #eef2f6;
+  --box: #eef3f8; --boxline: #6b7f95; --heavy: #fff1cf; --heavyline: #c08c17;
+  --hot: #ffe3e0; --hotline: #c05a4e; --free: #e4f4e6; --freeline: #2f7a3a;
+  --gate: #ece5f8; --gateline: #6f5aa8; --panel: #f8fafc;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117; --fg: #e6edf3; --muted: #9198a1; --rule: #30363d;
+    --codebg: #161b22; --accent: #4493f8; --thbg: #1b222c;
+    --box: #1d2a38; --boxline: #7d93aa; --heavy: #3a3017; --heavyline: #d4a017;
+    --hot: #3b1f1c; --hotline: #e08070; --free: #16301c; --freeline: #4caf6a;
+    --gate: #241f38; --gateline: #a18ddb; --panel: #11161d;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  background: var(--bg); color: var(--fg); margin: 0 auto; max-width: 62rem;
+  padding: 2rem 1.25rem 5rem;
+  font: 16px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+        "Helvetica Neue", Arial, sans-serif;
+}
+h1 { font-size: 1.9rem; line-height: 1.25; margin: 0 0 .35rem; }
+h2 { font-size: 1.35rem; margin: 2.5rem 0 .75rem; padding-bottom: .3rem;
+     border-bottom: 1px solid var(--rule); }
+h3 { font-size: 1.08rem; margin: 1.75rem 0 .5rem; }
+p, li { margin: .6rem 0; }
+a { color: var(--accent); }
+code {
+  background: var(--codebg); border-radius: 4px; padding: .1em .35em;
+  font: .87em/1.5 ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas,
+        monospace;
+}
+pre {
+  background: var(--codebg); border: 1px solid var(--rule); border-radius: 6px;
+  padding: .85rem 1rem; overflow-x: auto;
+}
+pre code { background: none; padding: 0; font-size: .82rem; }
+table { border-collapse: collapse; width: 100%; margin: 1rem 0;
+        font-size: .9rem; }
+th, td { border: 1px solid var(--rule); padding: .45rem .6rem;
+         text-align: left; vertical-align: top; }
+th { background: var(--thbg); }
+figure { margin: 1.5rem 0; }
+figcaption { color: var(--muted); font-size: .86rem; margin-top: .5rem; }
+svg { max-width: 100%; height: auto; display: block; }
+svg .box { fill: var(--box); stroke: var(--boxline); stroke-width: 1.2; }
+svg .entry { fill: var(--box); stroke: var(--accent); stroke-width: 2; }
+svg .heavy { fill: var(--heavy); stroke: var(--heavyline); stroke-width: 1.4; }
+svg .hot { fill: var(--hot); stroke: var(--hotline); stroke-width: 1.4; }
+svg .free { fill: var(--free); stroke: var(--freeline); stroke-width: 1.4; }
+svg .gate { fill: var(--gate); stroke: var(--gateline); stroke-width: 1.4; }
+svg .panel { fill: var(--panel); stroke: var(--rule); stroke-width: 1; }
+svg .panel-title { fill: var(--fg); font-size: 14px; font-weight: 700; }
+svg .lbl { fill: var(--fg); font-size: 11.5px; }
+svg .elbl { fill: var(--muted); font-size: 10.5px; }
+svg .key { fill: var(--muted); font-size: 11.5px; }
+svg .edge { stroke: var(--boxline); stroke-width: 1.3; fill: none; }
+svg .edge.dashed { stroke-dasharray: 5 4; }
+svg .arrowhead { fill: var(--boxline); }
+nav.toc {
+  background: var(--codebg); border: 1px solid var(--rule); border-radius: 6px;
+  padding: .9rem 1.2rem; margin: 1.5rem 0;
+}
+nav.toc ol { margin: .3rem 0; padding-left: 1.3rem; }
+.lede { color: var(--muted); }
+</style>
+</head>
+<body>
+<h1>Reducing the time to import sglang (issue #10492)</h1>
+<p class="lede">Branch <code>perf/issue-10492-reduce-import-time</code> &mdash; static import-graph analysis plus the first batch of safe deferrals. Closure of the measured entry point: 1222 &rarr; 1165 in-tree modules.</p>
+<nav class="toc"><b>Contents</b>
+<ol>
+<li><a href="#summary">Summary</a></li>
+<li><a href="#background">Background</a></li>
+<li><a href="#root-cause">Root cause and motivation</a></li>
+<li><a href="#before">Code walkthrough &mdash; before</a></li>
+<li><a href="#after">Code walkthrough &mdash; after</a></li>
+<li><a href="#flowcharts">Flowcharts</a></li>
+<li><a href="#contract">Behavioural contract</a></li>
+<li><a href="#testing">Testing and verification</a></li>
+<li><a href="#risk">Risk, blast radius and rollback</a></li>
+<li><a href="#references">References</a></li>
+</ol>
+</nav>
+<h2 id="summary">1. Summary</h2>
+<p>Upstream issue #10492 reports that <code>python -c "from sglang.srt.managers.scheduler import Scheduler"</code> takes about 12&nbsp;s on an H100 and prints two things on the way: DeepGEMM's <code>All deep_gemm operations loaded successfully!</code> and a <code>torch/utils/cpp_extension.py</code> warning about <code>TORCH_CUDA_ARCH_LIST</code>. This branch does two things. It adds a static import-graph analysis of <code>python/sglang/</code> that names what the cost is made of and ranks the opportunities, and it applies the first batch of low-risk deferrals: six module-level imports in <code>sglang/srt/managers/scheduler.py</code> and <code>sglang/srt/debug_utils/pr_fix_toggle.py</code> move behind the gate that already decides whether their code path runs at all. The module-level import closure of the measured entry point drops from 1222 to 1165 in-tree modules, and <code>starlette</code> and <code>yaml</code> leave it entirely. No wall-clock number is claimed: the sandbox this was written in cannot import sglang.</p>
+<table>
+<tr><th>Field</th><th>Value</th></tr>
+<tr><td>Issue</td><td>sgl-project/sglang#10492 &mdash; "Reducing the time to import sglang"</td></tr>
+<tr><td>Upstream link</td><td><a href="https://github.com/sgl-project/sglang/issues/10492">github.com/sgl-project/sglang/issues/10492</a></td></tr>
+<tr><td>Branch</td><td><code>perf/issue-10492-reduce-import-time</code></td></tr>
+<tr><td>Type</td><td>Perf</td></tr>
+<tr><td>Base commit</td><td><code>59ae48e718</code></td></tr>
+<tr><td>Affected modules</td><td><code>sglang.srt.managers.scheduler</code>, <code>sglang.srt.debug_utils.pr_fix_toggle</code></td></tr>
+<tr><td>New test</td><td><code>test/registered/unit/managers/test_scheduler_deferred_imports.py</code></td></tr>
+</table>
+<h2 id="background">2. Background</h2>
+<h3>What Python does on <code>import</code></h3>
+<p><code>import a.b.c</code> is not a declaration. It is a statement that runs code:</p>
+<ul>
+<li>Python checks <code>sys.modules</code> for <code>a</code>, then <code>a.b</code>, then <code>a.b.c</code>. Anything already there is reused &mdash; this is why the cost is paid once per process, not once per import site.</li>
+<li>For each name not yet in <code>sys.modules</code>, the finders on <code>sys.meta_path</code> locate a file, the loader compiles it (or reads a cached <code>.pyc</code>), and the interpreter <b>executes the module body top to bottom</b>.</li>
+<li>Executing the body runs every statement in it: the other <code>import</code> statements, the decorators, the class bodies, the module-level assignments, and any function call written at column 0.</li>
+</ul>
+<p><code>from a.b import name</code> does all of the above for <code>a.b</code> and then one attribute lookup. It is not cheaper than <code>import a.b</code>.</p>
+<h3>Why a module-level import is transitive</h3>
+<p>Because step 3 runs the imported module's own <code>import</code> statements, one module-level import drags in that module's whole module-level import closure. If <code>scheduler.py</code> imports <code>lora_overlap_loader</code>, and <code>lora_overlap_loader</code> imports <code>lora_manager</code>, and <code>lora_manager</code> imports seventeen more modules, then <code>import sglang.srt.managers.scheduler</code> executes all of them &mdash; whether or not the process will ever serve a LoRA request. The cost of an entry point is therefore the size and weight of its transitive closure, not the length of its own import block.</p>
+<h3>Why <code>TYPE_CHECKING</code> and function-local imports cost nothing at startup</h3>
+<pre class="lang-python"><code>from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sglang.srt.rust_server.server import RustServer</code></pre>
+<p><code>typing.TYPE_CHECKING</code> is <code>False</code> at runtime and <code>True</code> only for a type checker reading the source. The <code>if</code> body is compiled but never executed, so the import never happens in a running process. The cost is zero. The price is that the name does not exist at runtime, so any annotation that uses it must be a string (<code>Optional["RustServer"]</code>) unless the module has <code>from __future__ import annotations</code>.</p>
+<pre class="lang-python"><code>def get_rust_server_class(self) -&gt; type["RustServer"]:
+    from sglang.srt.rust_server.server import RustServer
+
+    return RustServer</code></pre>
+<p>A function body is compiled at import but executed on call. The <code>import</code> statement inside it runs the first time the function runs; after that, <code>sys.modules</code> makes it a dictionary lookup, so repeated calls are cheap. Moving an import into the one function that needs it converts a startup cost into a first-use cost, and if the function never runs, into no cost at all.</p>
+<h3>The two log lines in the issue</h3>
+<p>Neither string is produced by sglang. <code>All deep_gemm operations loaded successfully!</code> is printed by the <code>deep_gemm</code> package's own <code>__init__</code>, and the <code>TORCH_CUDA_ARCH_LIST</code> warning comes from <code>torch/utils/cpp_extension.py</code>, which DeepGEMM's JIT compiler calls while it loads. Both are visible in the issue's output because something in the closure executes <code>import deep_gemm</code> at module level:</p>
+<pre class="lang-text"><code>python/sglang/srt/layers/deep_gemm_wrapper/configurer.py:81
+    ENABLE_JIT_DEEPGEMM = _compute_enable_deep_gemm()</code></pre>
+<p><code>_compute_enable_deep_gemm()</code> runs at import, queries the device SM (<code>get_device_sm()</code>), and finishes with <code>import deep_gemm</code> (configurer.py:74). The result is bound as a module-level constant, and about thirty modules read that constant through a module-level <code>from ... import ENABLE_JIT_DEEPGEMM</code>. That design is why the probe is unavoidable today, and why deferring it is not a small change &mdash; see the ranked table below.</p>
+<h2 id="root-cause">3. Root cause and motivation</h2>
+<p>The issue is precise about the symptom and silent about the cause:</p>
+<pre class="lang-text"><code>Now importing sglang takes too long. On my H100 machine, it took 12s
+to just import sglang.</code></pre>
+<p>A later comment breaks the time down by package:</p>
+<pre class="lang-text"><code>it costs 11s = 2s(vllm) + 5.5s(torch) + 1s(deepseekvl2 +
+transformers) + 0.7s(transformers) + 0.7s(managers)</code></pre>
+<p>Static analysis of the tree on <code>59ae48e718</code> explains the shape of that profile.</p>
+<p><b>The closure is very large.</b> <code>python/sglang/</code> holds 6168 Python modules. <code>sglang.srt.managers.scheduler</code> reaches <b>1222</b> of them through module-level imports alone, and through them <b>186</b> distinct non-stdlib third-party modules spread over <b>69</b> top-level packages. For comparison, <code>import sglang</code> itself reaches only 18 in-tree modules &mdash; <code>python/sglang/__init__.py</code> is already lazified with the repo's <code>LazyImport</code> helper. The problem is entirely on the <code>srt</code> side.</p>
+<p><b>The expensive leaves are reached many times over.</b> 35 of the third-party packages are ones that cost real time on a cold start. The edges that reach them are highly redundant:</p>
+<table>
+<tr><th>Third-party package</th><th>Module-level edges from sglang/ into it</th></tr>
+<tr><td><code>torch</code></td><td>703</td></tr>
+<tr><td><code>triton</code></td><td>178</td></tr>
+<tr><td><code>msgspec</code></td><td>170</td></tr>
+<tr><td><code>transformers</code></td><td>150</td></tr>
+<tr><td><code>numpy</code></td><td>69</td></tr>
+<tr><td><code>torch.distributed</code></td><td>44</td></tr>
+<tr><td><code>sgl_kernel</code></td><td>29</td></tr>
+<tr><td><code>flashinfer</code></td><td>24</td></tr>
+<tr><td><code>zmq</code></td><td>17</td></tr>
+<tr><td><code>PIL</code></td><td>14</td></tr>
+<tr><td><code>compressed_tensors</code></td><td>13</td></tr>
+<tr><td><code>pydantic</code>, <code>psutil</code></td><td>10 each</td></tr>
+<tr><td><code>fastapi</code>, <code>requests</code>, <code>huggingface_hub</code>, <code>cuda.bindings</code></td><td>7 each</td></tr>
+<tr><td><code>openai</code>, <code>safetensors</code>, <code>torchvision</code></td><td>5 each</td></tr>
+<tr><td><code>deep_gemm</code></td><td>4</td></tr>
+<tr><td><code>aiohttp</code></td><td>3</td></tr>
+<tr><td><code>uvicorn</code>, <code>vllm</code>, <code>xgrammar</code>, <code>deep_ep</code>, <code>pynvml</code>, <code>einops</code></td><td>2 each</td></tr>
+<tr><td><code>starlette</code>, <code>gguf</code>, <code>blake3</code>, <code>sentencepiece</code>, <code>modelscope</code>, <code>setproctitle</code></td><td>1 each</td></tr>
+</table>
+<p>With 703 separate module-level edges into <code>torch</code>, no single deferral removes <code>torch</code>. This is the honest reason the issue cannot be closed by one patch, and why the only packages a <i>single-edge</i> cut can remove today are the ones with exactly one edge.</p>
+<p><b>Module-level work, not just module-level imports.</b> Beyond the imports, the closure executes work at import time. The analysis script flags these in the scheduler closure:</p>
+<pre class="lang-text"><code>python/sglang/kernels/ops/__init__.py:39                  importlib.import_module()
+python/sglang/kernels/ops/attention/fla/utils.py:302,307  torch.cuda.get_device_capability()
+python/sglang/kernels/ops/gemm/bf16_tiled_small_m_gemm.py:202  torch.cuda.is_available()
+python/sglang/srt/batch_invariant_ops/batch_invariant_ops.py:42  print()
+python/sglang/srt/debug_utils/cuda_coredump.py:111        print()
+python/sglang/srt/layers/moe/kt_ep_wrapper.py:98          torch.compile()
+python/sglang/srt/layers/moe/moe_runner/deep_gemm.py:130  torch.compile()
+python/sglang/srt/layers/sampler.py:1015                  torch.compile()
+python/sglang/srt/layers/vocab_parallel_embedding.py:142  torch.compile()
+python/sglang/srt/managers/overlap_utils.py:92            torch.compile()
+python/sglang/srt/sampling/penalties.py:51                torch.compile()
+python/sglang/srt/speculative/dflash_utils.py:1263        torch.compile()
+python/sglang/srt/speculative/spec_utils.py:545           torch.compile()
+python/sglang/srt/utils/device.py:201,208                 torch.cpu.is_available()</code></pre>
+<p>On top of that, a <code>grep</code> for the <code>_is_cuda = is_cuda()</code> idiom finds <b>692</b> module-level platform probes under <code>python/sglang/srt/</code> and <code>python/sglang/kernels/</code>. Each one is cheap after <code>torch</code> is loaded, but each one is also a reason its module imports <code>torch</code> at all &mdash; they are what makes the 703 <code>torch</code> edges hard to thin out.</p>
+<p><b>Nothing in this issue is fixed yet, but one slice already landed.</b> PR #49914 removed a <code>transformers</code> pull from <code>sglang.srt.server_args</code>. The entry point this issue measures still carries the full closure.</p>
+<h3>Ranked opportunity table</h3>
+<p>Costs below are <b>estimated, not measured</b>. The sandbox cannot import sglang (no GPU, Python 3.9 default, sglang not installed), so the only number measured here is the static closure size. "Modules dropped" is exactly that: how many in-tree modules leave the <code>sglang.srt.managers.scheduler</code> module-level closure when that one edge is cut, computed by re-running the import-graph script with the edge removed.</p>
+<table>
+<tr><th>#</th><th>Opportunity</th><th>Modules dropped (measured, static)</th><th>Heavy packages freed</th><th>Est. wall-clock</th><th>Safety</th><th>Status</th></tr>
+<tr><td>1</td><td><code>scheduler</code> &rarr; <code>lora.lora_overlap_loader</code></td><td>18</td><td>&mdash;</td><td>small</td><td>high &mdash; one gated call site</td><td><b>done</b></td></tr>
+<tr><td>2</td><td><code>scheduler</code> &rarr; <code>rust_server.server</code></td><td>12</td><td><code>starlette</code></td><td>small</td><td>high &mdash; three gated call sites, same idiom already used in <code>entrypoints/engine.py</code></td><td><b>done</b></td></tr>
+<tr><td>3</td><td><code>scheduler</code> &rarr; <code>kernels.ops.mamba.triton_ops</code></td><td>10</td><td>&mdash;</td><td>medium &mdash; Triton kernel modules</td><td>high &mdash; already guarded by <code>try/except ImportError</code></td><td><b>done</b></td></tr>
+<tr><td>4</td><td><code>scheduler</code> &rarr; <code>disaggregation.decode_kvcache_offload_manager</code></td><td>7</td><td>&mdash;</td><td>small</td><td>high &mdash; one gated call site</td><td><b>done</b></td></tr>
+<tr><td>5</td><td><code>scheduler</code> &rarr; <code>models.unlimited_ocr_v2_support.scheduler_runtime</code></td><td>6</td><td>&mdash;</td><td>small</td><td>high &mdash; one gated call site</td><td><b>done</b></td></tr>
+<tr><td>6</td><td><code>pr_fix_toggle</code> &rarr; <code>source_patcher</code></td><td>4</td><td><code>yaml</code></td><td>small</td><td>high &mdash; debug-only env gate</td><td><b>done</b></td></tr>
+<tr><td>7</td><td><code>hf_transformers.common</code> &rarr; <code>configs.all_configs</code></td><td>50</td><td>&mdash;</td><td>large &mdash; pulls <code>PIL</code>, <code>torchvision</code>, <code>sentencepiece</code> edges</td><td><b>low</b> &mdash; the imports exist to register config classes with <code>AutoConfig</code>; deferring changes when registration happens</td><td>not attempted</td></tr>
+<tr><td>8</td><td><code>arg_groups.overrides</code> &rarr; <code>arg_groups.model_overrides</code></td><td>48</td><td>&mdash;</td><td>large &mdash; pulls <code>transformers</code> edges</td><td><b>low</b> &mdash; same registration problem, for <code>@register_model_override</code></td><td>not attempted</td></tr>
+<tr><td>9</td><td><code>layers/quantization/__init__.py</code> eager registry (<code>modelslim</code> 19, <code>gguf</code> 13, <code>quark</code> 13, <code>auto_round</code> 2)</td><td>~45 combined</td><td><code>gguf</code></td><td>medium</td><td><b>medium</b> &mdash; needs <code>QUANTIZATION_METHODS</code> to hold <code>"module:Class"</code> strings resolved in <code>get_quantization_config</code>; <code>.keys()</code> callers survive, direct <code>QUANTIZATION_METHODS[x]</code> callers do not</td><td>not attempted</td></tr>
+<tr><td>10</td><td><code>deep_gemm_wrapper/configurer.py:81</code> <code>ENABLE_JIT_DEEPGEMM</code></td><td>0 in-tree</td><td>would stop <code>import deep_gemm</code> at startup</td><td><b>largest single item named in the issue</b></td><td><b>low</b> &mdash; 138 references across 30+ modules read it as a module-level constant; needs PEP 562 <code>__getattr__</code> plus a sweep of every reader</td><td>not attempted</td></tr>
+<tr><td>11</td><td><code>scheduler</code> &rarr; <code>managers.schedule_policies.planner</code></td><td>11</td><td>&mdash;</td><td>small</td><td>low &mdash; constructed unconditionally</td><td>not attempted</td></tr>
+<tr><td>12</td><td><code>layers.dp_attention</code> &rarr; <code>device_communicators.custom_all_reduce_v2</code></td><td>10</td><td>&mdash;</td><td>small</td><td>medium</td><td>not attempted</td></tr>
+<tr><td>13</td><td>692 module-level platform probes (<code>_is_cuda = is_cuda()</code>)</td><td>n/a</td><td>would thin the 703 <code>torch</code> edges</td><td>large in aggregate</td><td><b>low</b> &mdash; repo-wide idiom change</td><td>not attempted</td></tr>
+</table>
+<p>Items 7, 8, 10 and 13 each need a GPU machine and <code>python -X importtime</code> to validate. They are the bulk of the remaining 12&nbsp;s and are deliberately out of scope here.</p>
+<h2 id="before">4. Code walkthrough &mdash; before</h2>
+<p>All snippets are verbatim from <code>59ae48e718</code>.</p>
+<h3><code>python/sglang/srt/managers/scheduler.py:73</code></h3>
+<pre class="lang-python"><code>if TYPE_CHECKING:
+    from torch.cuda import Stream as CudaStream
+
+    from sglang.srt.model_executor.model_runner import ModelRunner
+
+try:
+    from sglang.kernels.ops.mamba.triton_ops import (
+        initialize_mamba_selective_state_update_backend,
+    )
+except ImportError:
+    initialize_mamba_selective_state_update_backend = None</code></pre>
+<p>The <code>try</code> block is the problem line. The <code>except ImportError</code> makes the import optional, not deferred: when <code>sglang.kernels.ops.mamba.triton_ops</code> <i>is</i> installed &mdash; which is the normal case &mdash; the import succeeds and executes the whole Triton mamba kernel tree, ten in-tree modules, at scheduler import time. The <code>None</code> fallback only covers the build where the package is missing.</p>
+<h3><code>scheduler.py:112</code>, <code>:158</code>, <code>:415</code>, <code>:442</code></h3>
+<pre class="lang-python"><code>from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
+    DecodeKVCacheOffloadManager,
+)
+...
+from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+...
+from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
+    UocrSchedulerRuntime,
+)
+...
+from sglang.srt.rust_server.server import (
+    RustServer,
+    claim_sigterm_before_compiles,
+    drain_notify_name,
+)</code></pre>
+<p>Four module-level imports for four code paths that most launches never take. Each name is used in exactly one gated place:</p>
+<pre class="lang-python"><code>    # scheduler.py:2984 -- LoRA overlap loading
+    def init_lora_overlap_loader(self) -&gt; None:
+        if self.enable_lora_overlap_loading:
+            self.lora_overlap_loader = LoRAOverlapLoader(
+                self.tp_worker.model_runner.lora_manager
+            )
+
+    # scheduler.py:3437 -- decode KV offload
+    def maybe_init_decode_offload_manager(self) -&gt; None:
+        self.decode_offload_manager = None
+        if decode_offloads_kvcache():
+            self.decode_offload_manager = DecodeKVCacheOffloadManager(
+
+    # scheduler.py:3115 -- Unlimited-OCR v2
+    def maybe_init_uocr_runtime(self) -&gt; None:
+        """Initialize Unlimited-OCR v2 split-document KV reuse and prefetch."""
+        if not is_unlimited_ocr_v2(self.model_config.hf_config):
+            return
+        runner = self._target_model_runner()
+        self.uocr_runtime = UocrSchedulerRuntime(
+
+    # scheduler.py:3106 and :8119 -- Rust server
+    def get_rust_server_class(self) -&gt; type[RustServer]:
+        return RustServer
+
+    kill_itself_when_parent_died()
+    if envs.SGLANG_RUST_SERVER.get():
+        claim_sigterm_before_compiles()</code></pre>
+<p><code>drain_notify_name</code> is used once, inside <code>maybe_init_rust_server</code>, after the method has already returned early for every rank that does not host the listener. The same two helpers are <i>already</i> imported function-locally elsewhere in the tree &mdash; <code>entrypoints/engine.py:2202</code> and <code>entrypoints/http_server.py:3580</code> both write <code>from sglang.srt.rust_server.server import drain_notify_name</code> inside a function. The scheduler was the only module paying for them up front.</p>
+<h3><code>python/sglang/srt/debug_utils/pr_fix_toggle.py:7</code></h3>
+<pre class="lang-python"><code>from sglang.srt.debug_utils.source_patcher import apply_patches_from_config
+from sglang.srt.environ import envs
+
+...
+
+def maybe_revert_pr_fix() -&gt; None:
+    if pr_num := envs.SGLANG_DEBUG_REVERT_PR.get():
+        _revert_pr_fix(pr_num)
+
+
+def _revert_pr_fix(pr_num: int) -&gt; None:
+    if pr_num not in _PR_FIX_REVERT_YAML:
+        raise NotImplementedError(
+            f"PR #{pr_num} revert is not registered; "
+            f"available: {sorted(_PR_FIX_REVERT_YAML.keys())}"
+        )
+    apply_patches_from_config(_PR_FIX_REVERT_YAML[pr_num])</code></pre>
+<p><code>maybe_revert_pr_fix()</code> is called unconditionally from <code>Scheduler.__init__</code> (<code>scheduler.py:685</code> on <code>main</code>, <code>:671</code> here) and does nothing unless <code>SGLANG_DEBUG_REVERT_PR</code> is set &mdash; a regression-test-only switch. Its module-level import nevertheless loads the source patcher, its AST rewriter, <code>yaml</code>, and a <code>pydantic</code> model, on every single launch.</p>
+<h2 id="after">5. Code walkthrough &mdash; after</h2>
+<h3><code>python/sglang/srt/managers/scheduler.py:73</code></h3>
+<pre class="lang-python"><code>if TYPE_CHECKING:
+    from torch.cuda import Stream as CudaStream
+
+    from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
+        UocrSchedulerRuntime,
+    )
+    from sglang.srt.rust_server.server import RustServer</code></pre>
+<p>Two of the five deferred names are used in annotations, so they move into the existing <code>TYPE_CHECKING</code> block rather than disappearing. A type checker still resolves <code>Optional["RustServer"]</code>; a running process never executes the import. The third, <code>LoRAOverlapLoader</code>, is not used in any annotation and is simply gone from module scope &mdash; adding it here would have been dead weight, and <code>ruff --select=F401</code> would have flagged it.</p>
+<h3><code>scheduler.py:554</code> and <code>:565</code></h3>
+<pre class="lang-python"><code>    rust_server: Optional["RustServer"] = None
+
+    uocr_runtime: Optional["UocrSchedulerRuntime"] = None</code></pre>
+<p>These are class-body annotations with defaults. <code>scheduler.py</code> has no <code>from __future__ import annotations</code>, so a class-body annotation <i>is</i> evaluated at class creation time; the quotes are what make a <code>TYPE_CHECKING</code>-only name legal here. The surrounding file already uses the same device &mdash; <code>_target_model_runner(self) -&gt; "ModelRunner"</code> at <code>scheduler.py:3111</code> quotes a <code>TYPE_CHECKING</code>-only name the same way &mdash; so <code>ruff</code>'s <code>UP037</code> ("remove redundant quotes") correctly leaves both alone.</p>
+<h3><code>scheduler.py:1125</code></h3>
+<pre class="lang-python"><code>    def init_mamba_backend(self) -&gt; None:
+        # Imported here: the Triton mamba kernels are one of the slowest module
+        # trees to load, and only a hybrid model ever dispatches to them.
+        try:
+            from sglang.kernels.ops.mamba.triton_ops import (
+                initialize_mamba_selective_state_update_backend,
+            )
+        except ImportError:
+            return
+        initialize_mamba_selective_state_update_backend(self.server_args)</code></pre>
+<p>The <code>try/except ImportError</code> moves with the import, so the "package not installed" build behaves exactly as before: the helper does nothing. What changes is <i>when</i> the ten-module Triton tree loads &mdash; at <code>Scheduler.__init__</code> instead of at <code>import scheduler</code>. The <code>is not None</code> guard disappears because the <code>except</code> branch now expresses the same thing. <code>python/sglang/benchmark/model_batch.py:388</code> already imports this helper inside a function, so the shape is not new to the repo.</p>
+<h3><code>scheduler.py:2977</code></h3>
+<pre class="lang-python"><code>    def init_lora_overlap_loader(self) -&gt; None:
+        if self.enable_lora_overlap_loading:
+            from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+
+            self.lora_overlap_loader = LoRAOverlapLoader(
+                self.tp_worker.model_runner.lora_manager
+            )</code></pre>
+<p>The import sits <i>inside</i> the <code>if</code>, not at the top of the method, so a launch without <code>--enable-lora-overlap-loading</code> never loads <code>lora_manager</code> and its 17 dependencies at all. <code>Scheduler</code> follows the repo's <code>init_*</code> convention (the <code>large-class-style</code> repo skill), and this stays within it: the method is still a gate plus one construction.</p>
+<h3><code>scheduler.py:3103</code>, <code>:3049</code>, <code>:8126</code></h3>
+<pre class="lang-python"><code>    def get_rust_server_class(self) -&gt; type["RustServer"]:
+        from sglang.srt.rust_server.server import RustServer
+
+        return RustServer
+
+        # inside maybe_init_rust_server, past the hosts_listener gate
+        from sglang.srt.rust_server.server import drain_notify_name
+
+        rust_server = self.get_rust_server_class().launch(
+            self, frontend_cpu_share=frontend_cpu_share
+        )
+
+    # inside configure_scheduler_process
+    if envs.SGLANG_RUST_SERVER.get():
+        from sglang.srt.rust_server.server import claim_sigterm_before_compiles
+
+        claim_sigterm_before_compiles()</code></pre>
+<p><code>get_rust_server_class</code> exists as a fork override point, so the class object genuinely has to be returned at runtime; only the annotation can be type-only. Every in-tree caller reaches it through <code>maybe_init_rust_server</code>, which calls it only when <code>SGLANG_RUST_SERVER</code> is set (<code>scheduler.py:3032</code>), so the import still never runs on a default launch. By the time <code>drain_notify_name</code> is imported, <code>get_rust_server_class()</code> has loaded the module anyway, so the second import is a <code>sys.modules</code> hit.</p>
+<h3><code>python/sglang/srt/debug_utils/pr_fix_toggle.py:126</code></h3>
+<pre class="lang-python"><code>def _revert_pr_fix(pr_num: int) -&gt; None:
+    if pr_num not in _PR_FIX_REVERT_YAML:
+        raise NotImplementedError(
+            f"PR #{pr_num} revert is not registered; "
+            f"available: {sorted(_PR_FIX_REVERT_YAML.keys())}"
+        )
+    # Imported here so the source patcher (and its yaml/pydantic dependencies)
+    # stays out of every import that only reaches `maybe_revert_pr_fix`.
+    from sglang.srt.debug_utils.source_patcher import apply_patches_from_config
+
+    apply_patches_from_config(_PR_FIX_REVERT_YAML[pr_num])</code></pre>
+<p>The import moves into <code>_revert_pr_fix</code>, which only <code>maybe_revert_pr_fix</code> calls, and only when <code>SGLANG_DEBUG_REVERT_PR</code> is set. It stays <i>after</i> the <code>NotImplementedError</code> check so an unregistered PR number still fails the same way without loading anything. The import still names the <code>source_patcher</code> package rather than <code>source_patcher.code_patcher</code>, because the package <code>__init__</code> is the module that declares the re-export &mdash; the <code>check-indirect-imports</code> pre-commit hook explicitly allows a package <code>__init__.py</code> to export a name it imports.</p>
+<h3>Why no new lazy-import helper</h3>
+<p>The repo already has <code>LazyImport</code> (<code>python/sglang/_lazy_import.py</code>), used by <code>python/sglang/__init__.py</code>, <code>sglang/multimodal_gen/__init__.py</code>, <code>srt/layers/sampler.py</code> and five more modules. It is the right tool for a <i>public</i> attribute that must keep answering <code>sglang.X</code> while deferring the load. None of the six names here is a public attribute: each has exactly one in-tree consumer, in one gated branch. A plain function-local <code>import</code> is less machinery for the same effect, and it is what <code>entrypoints/engine.py</code> and <code>entrypoints/http_server.py</code> already do for two of these very symbols. No new helper was written.</p>
+<h2 id="flowcharts">6. Flowcharts</h2>
+<p>Three diagrams: the import chain from the command the issue measures down to the expensive leaves, the before/after of the chains this branch broke, and what Python actually executes on an <code>import</code>.</p>
+<figure>
+
+<svg viewBox="0 0 1000 540" role="img" width="100%"
+     aria-labelledby="fig1-title fig1-desc">
+  <title id="fig1-title">Import chain from the measured entry point to its
+  expensive leaves</title>
+  <desc id="fig1-desc">The scheduler module reaches DeepGEMM through
+  fp8_utils and the deep_gemm_wrapper configurer, the Hugging Face config
+  registry through hf_transformers.common, the OpenAI protocol module through
+  the reasoning parser, and the quantization registry directly. Every branch
+  ends at torch, which 703 module-level edges point to.</desc>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7"
+            markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" class="arrowhead"/>
+    </marker>
+  </defs>
+
+  <rect x="300" y="8" width="400" height="38" rx="5" class="entry"/><text x="500.0" y="28" text-anchor="middle" class="lbl">python -c 'from sglang.srt.managers.scheduler</text><text x="500.0" y="43" text-anchor="middle" class="lbl">import Scheduler'</text>
+  <path d="M 500 46 L 500 68" class="edge" marker-end="url(#arrow)"/>
+  <rect x="310" y="69" width="380" height="40" rx="5" class="entry"/><text x="500.0" y="89" text-anchor="middle" class="lbl">sglang.srt.managers.scheduler</text><text x="500.0" y="104" text-anchor="middle" class="lbl">496 module-level import targets</text>
+  <path d="M 500 109 L 500 126 M 130 126 L 875 126" class="edge"/>
+  <path d="M 130 126 L 130 146" class="edge" marker-end="url(#arrow)"/>
+  <path d="M 378 126 L 378 146" class="edge" marker-end="url(#arrow)"/>
+  <path d="M 628 126 L 628 146" class="edge" marker-end="url(#arrow)"/>
+  <path d="M 875 126 L 875 146" class="edge" marker-end="url(#arrow)"/>
+
+  <rect x="10" y="147" width="240" height="30" rx="5" class="box"/><text x="130.0" y="167" text-anchor="middle" class="lbl">srt.layers.quantization.fp8_utils</text>
+  <path d="M 130 177 L 130 195" class="edge" marker-end="url(#arrow)"/>
+  <rect x="10" y="196" width="240" height="30" rx="5" class="box"/><text x="130.0" y="216" text-anchor="middle" class="lbl">deep_gemm_wrapper.entrypoint</text>
+  <path d="M 130 226 L 130 244" class="edge" marker-end="url(#arrow)"/>
+  <rect x="10" y="245" width="240" height="44" rx="5" class="hot"/><text x="130.0" y="265" text-anchor="middle" class="lbl">configurer.py:81</text><text x="130.0" y="280" text-anchor="middle" class="lbl">ENABLE_JIT_DEEPGEMM = _compute_...()</text>
+  <path d="M 68 289 L 68 307" class="edge" marker-end="url(#arrow)"/>
+  <rect x="10" y="308" width="115" height="42" rx="5" class="hot"/><text x="67.5" y="328" text-anchor="middle" class="lbl">get_device_sm()</text><text x="67.5" y="343" text-anchor="middle" class="lbl">device query</text>
+  <path d="M 192 289 L 192 307" class="edge" marker-end="url(#arrow)"/>
+  <rect x="135" y="308" width="115" height="42" rx="5" class="heavy"/><text x="192.5" y="328" text-anchor="middle" class="lbl">import deep_gemm</text><text x="192.5" y="343" text-anchor="middle" class="lbl">first log line</text>
+  <path d="M 192 350 L 192 368" class="edge" marker-end="url(#arrow)"/>
+  <rect x="80" y="369" width="170" height="42" rx="5" class="heavy"/><text x="165.0" y="389" text-anchor="middle" class="lbl">torch.utils.cpp_extension</text><text x="165.0" y="404" text-anchor="middle" class="lbl">second log line</text>
+
+  <rect x="262" y="147" width="232" height="42" rx="5" class="box"/><text x="378.0" y="167" text-anchor="middle" class="lbl">srt.configs.hybrid_arch</text><text x="378.0" y="182" text-anchor="middle" class="lbl">-&gt; hf_transformers.common</text>
+  <path d="M 378 189 L 378 207" class="edge" marker-end="url(#arrow)"/>
+  <rect x="262" y="208" width="232" height="42" rx="5" class="box"/><text x="378.0" y="228" text-anchor="middle" class="lbl">srt.configs.all_configs</text><text x="378.0" y="243" text-anchor="middle" class="lbl">+ 50 config modules</text>
+  <path d="M 320 250 L 320 268" class="edge" marker-end="url(#arrow)"/>
+  <rect x="262" y="269" width="110" height="42" rx="5" class="heavy"/><text x="317.0" y="289" text-anchor="middle" class="lbl">transformers</text><text x="317.0" y="304" text-anchor="middle" class="lbl">150 edges</text>
+  <path d="M 437 250 L 437 268" class="edge" marker-end="url(#arrow)"/>
+  <rect x="382" y="269" width="112" height="42" rx="5" class="heavy"/><text x="438.0" y="289" text-anchor="middle" class="lbl">PIL, torchvision</text><text x="438.0" y="304" text-anchor="middle" class="lbl">sentencepiece</text>
+
+  <rect x="512" y="147" width="232" height="42" rx="5" class="box"/><text x="628.0" y="167" text-anchor="middle" class="lbl">srt.parser</text><text x="628.0" y="182" text-anchor="middle" class="lbl">.reasoning_parser</text>
+  <path d="M 628 189 L 628 207" class="edge" marker-end="url(#arrow)"/>
+  <rect x="512" y="208" width="232" height="42" rx="5" class="box"/><text x="628.0" y="228" text-anchor="middle" class="lbl">srt.entrypoints</text><text x="628.0" y="243" text-anchor="middle" class="lbl">.openai.protocol</text>
+  <path d="M 628 250 L 628 268" class="edge" marker-end="url(#arrow)"/>
+  <rect x="512" y="269" width="232" height="42" rx="5" class="heavy"/><text x="628.0" y="289" text-anchor="middle" class="lbl">openai.types.responses</text><text x="628.0" y="304" text-anchor="middle" class="lbl">pydantic, xgrammar</text>
+
+  <rect x="760" y="147" width="230" height="42" rx="5" class="box"/><text x="875.0" y="167" text-anchor="middle" class="lbl">srt.layers.quantization</text><text x="875.0" y="182" text-anchor="middle" class="lbl">(__init__)</text>
+  <path d="M 818 189 L 818 207" class="edge" marker-end="url(#arrow)"/>
+  <rect x="760" y="208" width="112" height="42" rx="5" class="heavy"/><text x="816.0" y="228" text-anchor="middle" class="lbl">quantization.gguf</text><text x="816.0" y="243" text-anchor="middle" class="lbl">-&gt; gguf</text>
+  <path d="M 934 189 L 934 207" class="edge" marker-end="url(#arrow)"/>
+  <rect x="878" y="208" width="112" height="42" rx="5" class="box"/><text x="934.0" y="228" text-anchor="middle" class="lbl">modelslim, quark</text><text x="934.0" y="243" text-anchor="middle" class="lbl">32 modules</text>
+
+  <path d="M 165 411 L 165 437" class="edge dashed" marker-end="url(#arrow)"/>
+  <path d="M 378 311 L 378 437" class="edge dashed" marker-end="url(#arrow)"/>
+  <path d="M 628 311 L 628 437" class="edge dashed" marker-end="url(#arrow)"/>
+  <path d="M 875 250 L 875 437" class="edge dashed" marker-end="url(#arrow)"/>
+  <rect x="10" y="438" width="980" height="40" rx="5" class="heavy"/><text x="500.0" y="458" text-anchor="middle" class="lbl">torch - reached by 703 separate module-level edges from across the closure</text>
+
+  <text x="10" y="505" class="key">Shaded boxes are third-party packages that
+  cost real time on a cold start; the darker ones also run work at import.</text>
+  <text x="10" y="523" class="key">Dashed edges stand for "and eventually
+  torch", which every branch reaches.</text>
+</svg>
+
+<figcaption>Figure 1. The import chain from the command the issue measures down to the expensive leaves. Shaded boxes are third-party packages that cost real time on a cold start.</figcaption>
+</figure>
+<p><b>Reading it.</b> The entry point is one module that names 496 distinct modules in its module-level import block, and each of them is the root of its own subtree. One of those subtrees produces both log lines quoted in the issue: <code>fp8_utils &rarr; deep_gemm_wrapper &rarr; configurer</code> executes <code>import deep_gemm</code> at module level, and <code>deep_gemm</code> in turn reaches into <code>torch.utils.cpp_extension</code>, which emits the <code>TORCH_CUDA_ARCH_LIST</code> warning. No module in the scheduler closure imports <code>torch.utils.cpp_extension</code> itself: the only module-level importers in the tree are the <code>kernels/aot/setup_*.py</code> build scripts, and <code>srt/utils/cpp_extension_loader.py</code> already defers it into its functions. The other branches show where the bulk of the 1222 modules live &mdash; the config registry, the quantization registry and the OpenAI protocol module. <code>torch</code> sits at the bottom with 703 edges pointing at it, which is why no single deferral can remove it.</p>
+<figure>
+
+<svg viewBox="0 0 1000 560" role="img" width="100%"
+     aria-labelledby="fig2-title fig2-desc">
+  <title id="fig2-title">The six import chains before and after the
+  change</title>
+  <desc id="fig2-desc">On the left, six module-level imports leave the
+  scheduler module body, each pulling a subtree. On the right the same six
+  subtrees hang off the gated method that needs them, and two of the names
+  remain in the module only as TYPE_CHECKING imports.</desc>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7"
+            markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" class="arrowhead"/>
+    </marker>
+  </defs>
+
+  <rect x="5" y="5" width="487" height="550" rx="8" class="panel"/>
+  <text x="18" y="28" class="panel-title">Before: 1222 in-tree modules</text>
+  <rect x="15" y="38" width="300" height="28" rx="5" class="entry"/><text x="165.0" y="58" text-anchor="middle" class="lbl">scheduler.py module body</text>
+  <path d="M 60 66 L 60 470" class="edge"/>
+  <path d="M 60 100 L 112 100" class="edge" marker-end="url(#arrow)"/>
+  <rect x="115" y="78" width="370" height="44" rx="5" class="heavy"/><text x="300.0" y="98" text-anchor="middle" class="lbl">line 158: lora.lora_overlap_loader</text><text x="300.0" y="113" text-anchor="middle" class="lbl">-&gt; lora_manager + 16 more</text>
+  <path d="M 60 166 L 112 166" class="edge" marker-end="url(#arrow)"/>
+  <rect x="115" y="144" width="370" height="44" rx="5" class="heavy"/><text x="300.0" y="164" text-anchor="middle" class="lbl">line 442: rust_server.server</text><text x="300.0" y="179" text-anchor="middle" class="lbl">-&gt; rust_server.config -&gt; starlette</text>
+  <path d="M 60 232 L 112 232" class="edge" marker-end="url(#arrow)"/>
+  <rect x="115" y="210" width="370" height="44" rx="5" class="heavy"/><text x="300.0" y="230" text-anchor="middle" class="lbl">line 79: kernels.ops.mamba.triton_ops</text><text x="300.0" y="245" text-anchor="middle" class="lbl">-&gt; ssd_combined + 8 more -&gt; triton, einops</text>
+  <path d="M 60 298 L 112 298" class="edge" marker-end="url(#arrow)"/>
+  <rect x="115" y="276" width="370" height="44" rx="5" class="heavy"/><text x="300.0" y="296" text-anchor="middle" class="lbl">line 112: decode_kvcache_offload_manager</text><text x="300.0" y="311" text-anchor="middle" class="lbl">-&gt; hybrid_pool_assembler + 5 more</text>
+  <path d="M 60 364 L 112 364" class="edge" marker-end="url(#arrow)"/>
+  <rect x="115" y="342" width="370" height="44" rx="5" class="heavy"/><text x="300.0" y="362" text-anchor="middle" class="lbl">line 415: uocr_v2_support.scheduler_runtime</text><text x="300.0" y="377" text-anchor="middle" class="lbl">-&gt; 5 more</text>
+  <path d="M 60 430 L 112 430" class="edge" marker-end="url(#arrow)"/>
+  <rect x="115" y="408" width="370" height="44" rx="5" class="heavy"/><text x="300.0" y="428" text-anchor="middle" class="lbl">pr_fix_toggle.py:7 -&gt; source_patcher</text><text x="300.0" y="443" text-anchor="middle" class="lbl">-&gt; code_patcher -&gt; yaml, pydantic</text>
+  <text x="18" y="500" class="key">Six solid module-level edges; every
+  subtree loads on import.</text>
+
+  <rect x="508" y="5" width="487" height="550" rx="8" class="panel"/>
+  <text x="521" y="28" class="panel-title">After: 1165 in-tree modules</text>
+  <rect x="518" y="38" width="300" height="28" rx="5" class="entry"/><text x="668.0" y="58" text-anchor="middle" class="lbl">scheduler.py module body</text>
+  <path d="M 668 66 L 668 82" class="edge dashed" marker-end="url(#arrow)"/>
+  <rect x="518" y="83" width="470" height="30" rx="5" class="free"/><text x="753.0" y="103" text-anchor="middle" class="lbl">if TYPE_CHECKING: RustServer, UocrSchedulerRuntime</text>
+  <rect x="518" y="128" width="215" height="44" rx="5" class="gate"/><text x="625.5" y="148" text-anchor="middle" class="lbl">init_lora_overlap_loader()</text><text x="625.5" y="163" text-anchor="middle" class="lbl">if enable_lora_overlap_loading</text>
+  <path d="M 733 150 L 760 150" class="edge" marker-end="url(#arrow)"/>
+  <rect x="763" y="128" width="225" height="44" rx="5" class="box"/><text x="875.5" y="148" text-anchor="middle" class="lbl">lora.lora_overlap_loader</text><text x="875.5" y="163" text-anchor="middle" class="lbl">+ lora_manager + 16</text>
+  <rect x="518" y="184" width="215" height="44" rx="5" class="gate"/><text x="625.5" y="204" text-anchor="middle" class="lbl">maybe_init_rust_server()</text><text x="625.5" y="219" text-anchor="middle" class="lbl">if SGLANG_RUST_SERVER</text>
+  <path d="M 733 206 L 760 206" class="edge" marker-end="url(#arrow)"/>
+  <rect x="763" y="184" width="225" height="44" rx="5" class="box"/><text x="875.5" y="204" text-anchor="middle" class="lbl">rust_server.server</text><text x="875.5" y="219" text-anchor="middle" class="lbl">+ 11 more</text>
+  <rect x="518" y="240" width="215" height="44" rx="5" class="gate"/><text x="625.5" y="260" text-anchor="middle" class="lbl">init_mamba_backend()</text><text x="625.5" y="275" text-anchor="middle" class="lbl">try / except ImportError</text>
+  <path d="M 733 262 L 760 262" class="edge" marker-end="url(#arrow)"/>
+  <rect x="763" y="240" width="225" height="44" rx="5" class="box"/><text x="875.5" y="260" text-anchor="middle" class="lbl">kernels.ops.mamba</text><text x="875.5" y="275" text-anchor="middle" class="lbl">.triton_ops + 9 more</text>
+  <rect x="518" y="296" width="215" height="44" rx="5" class="gate"/><text x="625.5" y="316" text-anchor="middle" class="lbl">maybe_init_decode_offload_manager()</text><text x="625.5" y="331" text-anchor="middle" class="lbl">if decode_offloads_kvcache()</text>
+  <path d="M 733 318 L 760 318" class="edge" marker-end="url(#arrow)"/>
+  <rect x="763" y="296" width="225" height="44" rx="5" class="box"/><text x="875.5" y="316" text-anchor="middle" class="lbl">decode_kvcache_offload</text><text x="875.5" y="331" text-anchor="middle" class="lbl">_manager + 6 more</text>
+  <rect x="518" y="352" width="215" height="44" rx="5" class="gate"/><text x="625.5" y="372" text-anchor="middle" class="lbl">maybe_init_uocr_runtime()</text><text x="625.5" y="387" text-anchor="middle" class="lbl">if is_unlimited_ocr_v2(cfg)</text>
+  <path d="M 733 374 L 760 374" class="edge" marker-end="url(#arrow)"/>
+  <rect x="763" y="352" width="225" height="44" rx="5" class="box"/><text x="875.5" y="372" text-anchor="middle" class="lbl">uocr_v2_support</text><text x="875.5" y="387" text-anchor="middle" class="lbl">.scheduler_runtime + 5</text>
+  <rect x="518" y="408" width="215" height="44" rx="5" class="gate"/><text x="625.5" y="428" text-anchor="middle" class="lbl">_revert_pr_fix()</text><text x="625.5" y="443" text-anchor="middle" class="lbl">if SGLANG_DEBUG_REVERT_PR</text>
+  <path d="M 733 430 L 760 430" class="edge" marker-end="url(#arrow)"/>
+  <rect x="763" y="408" width="225" height="44" rx="5" class="box"/><text x="875.5" y="428" text-anchor="middle" class="lbl">source_patcher</text><text x="875.5" y="443" text-anchor="middle" class="lbl">+ 3 more</text>
+  <text x="521" y="482" class="key">Purple boxes are the gates that already
+  existed; the import now sits inside them.</text>
+  <text x="521" y="500" class="key">The green box costs nothing: compiled,
+  never executed.</text>
+</svg>
+
+<figcaption>Figure 2. The six chains this branch broke, before and after. Dashed edges are if TYPE_CHECKING: imports.</figcaption>
+</figure>
+<p><b>Reading it.</b> On the left, six module-level edges leave the module body and each drags a subtree with it; the panel headings carry the measured in-tree closure sizes. On the right the same six subtrees are still reachable, but only from inside a method that already had a gate in front of it. The dashed edge is the <code>if TYPE_CHECKING:</code> import, which a type checker follows and a running process does not. Nothing was deleted and no import path changed: <code>from sglang.srt.rust_server.server import RustServer</code> resolves exactly as before for every other module in the tree.</p>
+<figure>
+
+<svg viewBox="0 0 1000 440" role="img" width="100%"
+     aria-labelledby="fig3-title fig3-desc">
+  <title id="fig3-title">What Python executes on an import statement</title>
+  <desc id="fig3-desc">An import either hits the sys.modules cache or compiles
+  and executes the module body. Executing the body runs nested imports,
+  decorators, class bodies and module-level calls, but not TYPE_CHECKING
+  bodies and not function bodies.</desc>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7"
+            markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" class="arrowhead"/>
+    </marker>
+  </defs>
+
+  <rect x="330" y="8" width="300" height="32" rx="5" class="entry"/><text x="480.0" y="28" text-anchor="middle" class="lbl">import sglang.srt.managers.scheduler</text>
+  <path d="M 480 40 L 480 58" class="edge" marker-end="url(#arrow)"/>
+  <rect x="390" y="59" width="180" height="34" rx="5" class="gate"/><text x="480.0" y="79" text-anchor="middle" class="lbl">in sys.modules?</text>
+  <path d="M 390 76 L 320 76 L 320 120" class="edge" marker-end="url(#arrow)"/><text x="326" y="104" class="elbl">yes</text>
+  <rect x="60" y="121" width="300" height="30" rx="5" class="free"/><text x="210.0" y="141" text-anchor="middle" class="lbl">return the cached module - a dict lookup</text>
+  <path d="M 570 76 L 790 76 L 790 118" class="edge" marker-end="url(#arrow)"/><text x="700" y="70" class="elbl">no</text>
+  <rect x="620" y="119" width="340" height="30" rx="5" class="box"/><text x="790.0" y="139" text-anchor="middle" class="lbl">find the file, compile it or read the .pyc</text>
+  <path d="M 790 149 L 790 171" class="edge" marker-end="url(#arrow)"/>
+  <rect x="620" y="172" width="340" height="32" rx="5" class="hot"/><text x="790.0" y="192" text-anchor="middle" class="lbl">execute the module body top to bottom</text>
+
+  <path d="M 760 204 L 135 246" class="edge" marker-end="url(#arrow)"/>
+  <rect x="20" y="247" width="230" height="54" rx="5" class="hot"/><text x="135.0" y="267" text-anchor="middle" class="lbl">module-level import statements</text><text x="135.0" y="282" text-anchor="middle" class="lbl">-&gt; recurse into step 1</text>
+  <path d="M 780 204 L 380 246" class="edge" marker-end="url(#arrow)"/>
+  <rect x="265" y="247" width="230" height="54" rx="5" class="hot"/><text x="380.0" y="267" text-anchor="middle" class="lbl">class bodies, decorators,</text><text x="380.0" y="282" text-anchor="middle" class="lbl">module-level calls</text>
+  <path d="M 800 204 L 625 246" class="edge" marker-end="url(#arrow)"/>
+  <rect x="510" y="247" width="230" height="54" rx="5" class="free"/><text x="625.0" y="267" text-anchor="middle" class="lbl">if TYPE_CHECKING: body</text><text x="625.0" y="282" text-anchor="middle" class="lbl">compiled, never executed</text>
+  <path d="M 830 204 L 870 246" class="edge" marker-end="url(#arrow)"/>
+  <rect x="755" y="247" width="230" height="54" rx="5" class="free"/><text x="870.0" y="267" text-anchor="middle" class="lbl">def bodies</text><text x="870.0" y="282" text-anchor="middle" class="lbl">executed only on call</text>
+
+  <path d="M 20 274 L 8 274 L 8 24 L 325 24" class="edge" marker-end="url(#arrow)"/><text x="14" y="200" class="elbl">recurse</text>
+  <path d="M 625 301 L 625 345" class="edge dashed" marker-end="url(#arrow)"/>
+  <path d="M 870 301 L 870 330 L 715 330 L 715 345" class="edge dashed" marker-end="url(#arrow)"/>
+  <rect x="560" y="346" width="300" height="30" rx="5" class="free"/><text x="710.0" y="366" text-anchor="middle" class="lbl">no cost at startup</text>
+
+  <text x="20" y="405" class="key">Green: the three ways to pay nothing at
+  startup - a cache hit, a TYPE_CHECKING body, a function body.</text>
+  <text x="20" y="423" class="key">Every change on this branch moves an edge
+  from the left-hand red box into the right-hand green box.</text>
+</svg>
+
+<figcaption>Figure 3. What Python actually executes on an import statement, and the three places where the cost is zero.</figcaption>
+</figure>
+<p><b>Reading it.</b> The green boxes are the three ways to pay nothing at startup: a cached module, a <code>TYPE_CHECKING</code> body, and a function body. The recursion from the import-statements box back to the top is why one module-level import is never just one module &mdash; it is the whole subtree below it. Every change on this branch moves an edge from the recursing box into the function-body box.</p>
+<h2 id="contract">7. Behavioural contract</h2>
+<p>Callers may rely on:</p>
+<ul>
+<li><code>from sglang.srt.rust_server.server import RustServer</code>, <code>claim_sigterm_before_compiles</code>, <code>drain_notify_name</code>, <code>from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader</code>, <code>from sglang.srt.disaggregation.decode_kvcache_offload_manager import DecodeKVCacheOffloadManager</code>, <code>from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import UocrSchedulerRuntime</code>, <code>from sglang.kernels.ops.mamba.triton_ops import initialize_mamba_selective_state_update_backend</code> and <code>from sglang.srt.debug_utils.source_patcher import apply_patches_from_config</code> continuing to resolve from the modules that define them. No file moved and no <code>__init__.py</code> changed.</li>
+<li><code>Scheduler.get_rust_server_class()</code> still returning the class, so a fork that overrides it keeps working.</li>
+<li><code>Scheduler.rust_server</code> and <code>Scheduler.uocr_runtime</code> still defaulting to <code>None</code> at class level.</li>
+<li><code>maybe_revert_pr_fix()</code> still raising <code>NotImplementedError</code> for an unregistered PR number, before anything is imported or patched.</li>
+<li><code>init_mamba_backend()</code> still being a no-op when <code>sglang.kernels.ops.mamba.triton_ops</code> cannot be imported.</li>
+</ul>
+<p>Callers may <b>not</b> rely on:</p>
+<ul>
+<li><code>sglang.srt.managers.scheduler.RustServer</code>, <code>.LoRAOverlapLoader</code>, <code>.DecodeKVCacheOffloadManager</code>, <code>.UocrSchedulerRuntime</code>, <code>.claim_sigterm_before_compiles</code>, <code>.drain_notify_name</code>, <code>.initialize_mamba_selective_state_update_backend</code> or <code>sglang.srt.debug_utils.pr_fix_toggle.apply_patches_from_config</code> existing as module attributes. A repo-wide grep found no importer and no <code>unittest.mock.patch("sglang.srt.managers.scheduler.&lt;name&gt;")</code> for any of them, and the <code>check-indirect-imports</code> hook already forbids importing them through <code>scheduler</code>. A downstream fork that patched one of these addresses has to patch the defining module instead.</li>
+<li>An <code>ImportError</code> from <code>sglang.kernels.ops.mamba.triton_ops</code> surfacing at <code>import sglang.srt.managers.scheduler</code>. It now surfaces (and is swallowed) at <code>Scheduler.init_mamba_backend()</code>. A <i>non</i>-<code>ImportError</code> failure from that module &mdash; a Triton <code>RuntimeError</code>, say &mdash; also moves from import time to <code>Scheduler.__init__</code>; it still fails the launch, just a few frames later.</li>
+</ul>
+<p>Intentionally left unchanged:</p>
+<ul>
+<li><code>python/sglang/__init__.py</code>. Its closure is already 18 modules and it already uses <code>LazyImport</code>.</li>
+<li><code>deep_gemm_wrapper/configurer.py</code>. The <code>ENABLE_JIT_DEEPGEMM</code> probe is the single largest item in the issue's output and the one this branch did <b>not</b> touch &mdash; see row 10 of the ranked table.</li>
+<li><code>layers/quantization/__init__.py</code>, <code>hf_transformers/common.py</code> and <code>arg_groups/overrides.py</code>. Rows 7&ndash;9 of the ranked table.</li>
+<li>Every module-level platform probe (<code>_is_cuda = is_cuda()</code>). Row 13.</li>
+</ul>
+<h2 id="testing">8. Testing and verification</h2>
+<h3>What was run</h3>
+<p><b>Static import-graph analysis.</b> A standalone script (kept outside the repo, at <code>/tmp/importgraph/graph.py</code>, run with <code>/usr/bin/python3.13 -I</code>) parses all 6168 modules under <code>python/sglang/</code> with <code>ast</code> and builds the module-level import graph. It resolves relative imports against the importing module's package, excludes <code>if TYPE_CHECKING:</code> bodies and function bodies, includes <code>if</code>/<code>try</code>/<code>class</code> bodies, and resolves <code>from pkg import name</code> to <code>pkg.name</code> when that submodule exists on disk and to <code>pkg</code> otherwise. Closure sizes:</p>
+<table>
+<tr><th>Entry point</th><th>Before</th><th>After</th><th>Delta</th></tr>
+<tr><td><code>sglang.srt.managers.scheduler</code> &mdash; in-tree modules</td><td>1222</td><td>1165</td><td><b>-57 (-4.7&nbsp;%)</b></td></tr>
+<tr><td><code>sglang.srt.managers.scheduler</code> &mdash; third-party modules</td><td>186</td><td>184</td><td>-2</td></tr>
+<tr><td><code>sglang.srt.managers.scheduler</code> &mdash; third-party top-level packages</td><td>69</td><td>67</td><td>-2 (<code>starlette</code>, <code>yaml</code>)</td></tr>
+<tr><td><code>sglang.srt.managers.scheduler</code> &mdash; "expensive" packages</td><td>35</td><td>34</td><td>-1 (<code>starlette</code>)</td></tr>
+<tr><td><code>sglang</code></td><td>18</td><td>18</td><td>0</td></tr>
+<tr><td><code>scheduler.py</code> own module-level import targets</td><td>508</td><td>496</td><td>-12</td></tr>
+</table>
+<p>The -57 is the exact sum of the six per-edge drops in the ranked table (18 + 12 + 10 + 7 + 6 + 4), which is the cross-check that no deferred subtree is still reachable by another module-level path.</p>
+<p><b>Syntax check.</b></p>
+<pre class="lang-bash"><code>/usr/bin/python3.13 -m compileall -q \
+  python/sglang/srt/managers/scheduler.py \
+  python/sglang/srt/debug_utils/pr_fix_toggle.py \
+  test/registered/unit/managers/test_scheduler_deferred_imports.py</code></pre>
+<p><b>Pre-commit.</b> All hooks pass, including <code>check-indirect-imports</code>, <code>check-srt-utils-imports</code>, <code>check-registered-tests</code>, <code>isort</code>, <code>ruff --select=F401,F821,F823,UP037</code> and <code>ruff-format</code>.</p>
+<p><b>Regression-guard self-check.</b> The static pin in the new test was run against both revisions of <code>scheduler.py</code>: it reports no regression on this branch, and reports all five deferred subtrees (lines 79, 112, 158, 415, 442) when pointed at <code>HEAD:scheduler.py</code>. A guard that cannot fail is not a guard.</p>
+<h3>What was not run, and why</h3>
+<ul>
+<li><b>No wall-clock measurement.</b> The sandbox has no GPU, 2 CPUs, ~7&nbsp;GB RAM, Python 3.9 as the default interpreter, and no installed <code>sglang</code>. <code>python -X importtime</code> was not run and <b>no speedup in seconds is claimed anywhere in this document</b>. <code>TODO: measure on an H100 before quoting a speedup.</code></li>
+<li><b>The test suite was not executed.</b> <code>sglang</code> is not importable here, so even the CPU unit tests cannot run.</li>
+<li><b>The gated code paths were not exercised.</b> LoRA overlap loading, the embedded Rust server, decode KV-cache offload, Unlimited-OCR v2 and the mamba backend each need hardware and a matching checkpoint.</li>
+</ul>
+<p>A reviewer with hardware should run:</p>
+<pre class="lang-bash"><code>pytest test/registered/unit/managers/test_scheduler_deferred_imports.py -v
+
+# the before/after profile the issue asks for
+python -X importtime -c "from sglang.srt.managers.scheduler import Scheduler" 2&gt; import.log
+
+# each deferred path still initializes
+python -m sglang.launch_server --model-path &lt;hybrid-mamba-model&gt; --disable-cuda-graph
+SGLANG_RUST_SERVER=1 python -m sglang.launch_server --model-path &lt;model&gt;
+python -m sglang.launch_server --model-path &lt;model&gt; --lora-paths &lt;adapter&gt; \
+    --enable-lora-overlap-loading
+SGLANG_DEBUG_REVERT_PR=25015 python -c \
+    "from sglang.srt.debug_utils.pr_fix_toggle import maybe_revert_pr_fix; maybe_revert_pr_fix()"</code></pre>
+<h3>The new test</h3>
+<p><code>test/registered/unit/managers/test_scheduler_deferred_imports.py</code> registers with <code>register_cpu_ci(est_time=5, suite="base-a-test-cpu")</code> and subclasses <code>CustomTestCase</code>, per <code>test/registered/unit/README.md</code>. It holds two guards:</p>
+<ul>
+<li><code>TestPrFixToggleImportCost</code> is the runtime <code>sys.modules</code> check the issue invites. A subprocess snapshots <code>sys.modules</code>, imports <code>sglang.srt.debug_utils.pr_fix_toggle</code>, and asserts that the import pulled in neither <code>sglang.srt.debug_utils.source_patcher*</code> nor <code>yaml</code> nor <code>pydantic</code>. Comparing against a snapshot rather than asserting absolute absence makes it immune to whatever a CI image's <code>sitecustomize</code> already imported. <code>pr_fix_toggle</code> is a legitimate light entry point: its only non-stdlib import is <code>sglang.srt.environ</code>, which is stdlib-only.</li>
+<li><code>TestSchedulerDeferredImports</code> is a static <code>ast</code> pin on <code>scheduler.py</code>'s module-level imports, plus a check that every pinned module path still exists so a rename cannot make the pin vacuously pass.</li>
+</ul>
+<p>The scheduler side is deliberately <i>not</i> a <code>sys.modules</code> test. Importing <code>sglang.srt.managers.scheduler</code> on a CPU runner needs <code>maybe_stub_sgl_kernel()</code> and still loads <code>torch</code> and over a thousand modules; a subprocess doing that would be slow and would fail for reasons unrelated to the invariant. The repo has precedent for both shapes &mdash; <code>test/registered/unit/multimodal/test_processor_trainer_import.py</code> for the subprocess <code>sys.modules</code> check, <code>test/registered/unit/test_server_args_namespaces.py</code> for the <code>ast</code> pin &mdash; and this test uses whichever is honest for each module.</p>
+<h2 id="risk">9. Risk, blast radius and rollback</h2>
+<p><b>Blast radius.</b> Two production files, 36 inserted and 24 deleted lines. No hardware backend, kernel, model or public API is touched. The change is import placement only; no function body, argument, or return value changed.</p>
+<p><b>Risk 1 &mdash; a deferred symbol was reached by a name this branch did not check.</b> Mitigated by a repo-wide grep for each of the eight symbols, covering <code>from ... import</code>, <code>patch("...")</code> strings and <code>getattr</code>. Nothing outside the defining modules and <code>scheduler.py</code> referenced them. The <code>check-indirect-imports</code> hook independently forbids importing them through <code>scheduler</code>.</p>
+<p><b>Risk 2 &mdash; a first-use import inside a hot path.</b> None of the six is in a hot path. Five are in <code>Scheduler.__init__</code> helpers and the sixth (<code>claim_sigterm_before_compiles</code>) is in process setup. <code>get_rust_server_class()</code> is called three times, all during <code>maybe_init_rust_server</code>; after the first, the import is a <code>sys.modules</code> lookup.</p>
+<p><b>Risk 3 &mdash; a circular import appearing at call time.</b> Deferred imports can hide a cycle that a module-level import would have exposed immediately. Here the direction of every deferred edge is unchanged and all six modules already imported cleanly from <code>scheduler.py</code> at module level, so no new cycle is introduced; the import just happens later.</p>
+<p><b>Risk 4 &mdash; import failures surfacing later.</b> Covered in the behavioural contract: a <code>sglang.kernels.ops.mamba.triton_ops</code> failure now surfaces in <code>Scheduler.__init__</code> rather than at module import. The launch still fails; the traceback has a different top frame.</p>
+<p><b>Rollback.</b> <code>git revert</code> the commit. The change is self-contained: six import statements move back to module scope, two annotations lose their quotes, and the new test file is deleted. Nothing downstream needs to change.</p>
+<h2 id="references">10. References</h2>
+<ul>
+<li>Upstream issue: <a href="https://github.com/sgl-project/sglang/issues/10492">sgl-project/sglang#10492</a> &mdash; "Reducing the time to import sglang" (<code>good first issue</code>, <code>high priority</code>)</li>
+<li>Related merged slice: <a href="https://github.com/sgl-project/sglang/pull/49914">sgl-project/sglang#49914</a> &mdash; kept <code>transformers</code> out of <code>sglang.srt.server_args</code></li>
+<li>Stalled prior attempt referenced in the issue thread: sgl-project/sglang#12510</li>
+<li>Profiling method from the issue thread: <code>python -X importtime</code> plus <a href="https://kmichel.github.io/python-importtime-graph/">python-importtime-graph</a></li>
+<li>Files changed: <code>python/sglang/srt/managers/scheduler.py</code>, <code>python/sglang/srt/debug_utils/pr_fix_toggle.py</code>, <code>test/registered/unit/managers/test_scheduler_deferred_imports.py</code> (new)</li>
+<li>Files read but not changed, named in the ranked table: <code>python/sglang/srt/layers/deep_gemm_wrapper/configurer.py</code>, <code>python/sglang/srt/layers/quantization/__init__.py</code>, <code>python/sglang/srt/hf_transformers/common.py</code>, <code>python/sglang/srt/arg_groups/overrides.py</code>, <code>python/sglang/_lazy_import.py</code></li>
+<li>Repo guidance followed: <code>test/registered/unit/README.md</code> (test placement, <code>register_cpu_ci</code>, <code>CustomTestCase</code>), <code>.claude/skills/large-class-style</code> (<code>Scheduler</code> <code>init_*</code> conventions), <code>docs/docs/developer_guide/contribution_guide.mdx</code> (PR title format, code style)</li>
+<li>Existing idioms reused: <code>python/sglang/srt/entrypoints/engine.py:2202</code> and <code>python/sglang/srt/entrypoints/http_server.py:3580</code> (function-local <code>drain_notify_name</code> import), <code>python/sglang/benchmark/model_batch.py:388</code> (function-local mamba backend import), <code>python/sglang/srt/managers/scheduler.py:3111</code> (quoted <code>TYPE_CHECKING</code> annotation)</li>
+</ul>
+</body>
+</html>

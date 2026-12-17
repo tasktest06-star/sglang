@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Dict
 
-from sglang.srt.debug_utils.source_patcher import apply_patches_from_config
 from sglang.srt.environ import envs
 
 _PR_REVERT_YAML_25015 = """
@@ -130,4 +129,8 @@ def _revert_pr_fix(pr_num: int) -> None:
             f"PR #{pr_num} revert is not registered; "
             f"available: {sorted(_PR_FIX_REVERT_YAML.keys())}"
         )
+    # Imported here so the source patcher (and its yaml/pydantic dependencies)
+    # stays out of every import that only reaches `maybe_revert_pr_fix`.
+    from sglang.srt.debug_utils.source_patcher import apply_patches_from_config
+
     apply_patches_from_config(_PR_FIX_REVERT_YAML[pr_num])
