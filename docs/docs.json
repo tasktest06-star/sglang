@@ -1134,6 +1134,7 @@
                 "pages": [
                   "docs/references/multi_node_deployment/multi_node_index",
                   "docs/references/multi_node_deployment/multi_node",
+                  "docs/references/multi_node_deployment/slurm",
                   "docs/references/multi_node_deployment/deploy_on_k8s",
                   "docs/references/multi_node_deployment/lws_pd/lws_pd_deploy",
                   "docs/references/multi_node_deployment/rbg_pd/deepseekv32_pd",

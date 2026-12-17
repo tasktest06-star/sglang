@@ -1,0 +1,241 @@
+---
+title: "Running SGLang on Slurm"
+description: "Submit SGLang as a Slurm batch job: single-node serving, multi-node tensor parallelism across an allocation, and batch evaluation jobs."
+---
+
+Slurm is the scheduler most HPC clusters use to hand out GPU nodes. This page
+covers how an SGLang server maps onto a Slurm allocation, and how to launch one
+with `sbatch`.
+
+Ready-to-edit scripts for every case below live in
+[examples/slurm](https://github.com/sgl-project/sglang/tree/main/examples/slurm):
+`serve_single_node.sh`, `serve_multi_node.sh` and `offline_eval.sh`. Their
+[README](https://github.com/sgl-project/sglang/tree/main/examples/slurm/README.md)
+carries the prerequisites, the container variants and a troubleshooting guide.
+
+## How SGLang maps onto an allocation
+
+Three Slurm concepts matter here:
+
+- **The allocation.** `sbatch script.sh` queues a job described by the `#SBATCH`
+  lines at the top of the script. When the scheduler grants it, the script runs
+  once, on the first node of the allocation.
+- **The job step.** Inside the allocation, `srun` runs a command on every node
+  at once and sets `SLURM_NODEID` and `SLURM_PROCID` per copy, so each copy can
+  tell which rank it is.
+- **The resource request.** `--nodes`, `--gres=gpu:N`, `--partition`,
+  `--account` and `--time` are what the scheduler reads. The first three decide
+  whether the job can run at all, and all of them are site-specific.
+
+SGLang expects **one server process per node**. That process starts one
+scheduler subprocess per local GPU itself, so the Slurm task count is the node
+count, never the GPU count:
+
+```bash Command
+#SBATCH --nodes=2
+#SBATCH --ntasks-per-node=1
+#SBATCH --gres=gpu:8
+```
+
+Those three lines give two processes, each owning eight GPUs, for a
+`--tp-size 16` deployment.
+
+## Single node
+
+For one node, no `srun` is needed: the batch script itself runs on the allocated
+node and can launch the server directly.
+
+```bash Command
+#!/bin/bash
+#SBATCH --job-name=sglang-serve
+#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --gres=gpu:1
+#SBATCH --time=02:00:00
+#SBATCH --partition=gpu
+#SBATCH --output=sglang-serve-%j.out
+
+set -euo pipefail
+
+MODEL_PATH="${MODEL_PATH:-meta-llama/Llama-3.1-8B-Instruct}"
+HOST="${HOST:-0.0.0.0}"
+PORT="${PORT:-30000}"
+
+# HF_HOME must be on a filesystem the compute nodes can read and write.
+export HF_HOME=/shared/scratch/$USER/huggingface
+
+sglang serve \
+    --model-path "$MODEL_PATH" \
+    --tp-size 1 \
+    --host "$HOST" \
+    --port "$PORT"
+```
+
+`--host 0.0.0.0` makes the server reachable from the login node; the default
+`127.0.0.1` would leave it reachable only from inside the job.
+
+## Multi node
+
+A model whose weights do not fit on one node is sharded tensor-parallel across
+the whole allocation. Each process needs three extra flags:
+
+| Flag | Value |
+| --- | --- |
+| `--nnodes` | How many nodes the allocation has |
+| `--node-rank` | This node's index, `0` for the first |
+| `--dist-init-addr` | `host:port` that rank 0 binds, and every rank connects to |
+
+Rank 0 listens at `--dist-init-addr` for the `torch.distributed` rendezvous.
+Every rank must be given the same value, and a distinct `--node-rank`.
+
+### Resolving the head node
+
+`SLURM_JOB_NODELIST` is compressed, so expand it and take the first entry: that
+is the node whose tasks get `SLURM_NODEID=0`.
+
+```bash Command
+mapfile -t NODES < <(scontrol show hostnames "$SLURM_JOB_NODELIST")
+HEAD_NODE="${NODES[0]}"
+HEAD_IP="$(srun --nodes=1 --ntasks=1 --nodelist="$HEAD_NODE" \
+    hostname --all-ip-addresses | awk '{ print $1 }')"
+```
+
+Resolve the address *on the head node itself* rather than through DNS from the
+batch host. `--dist-init-addr` must be an address rank 0 can bind locally, and a
+node's forward DNS often points at a management alias it cannot bind. That
+mismatch is the most common cause of a job that hangs at `Init torch distributed
+begin`. `hostname --all-ip-addresses` is used instead of `--ip-address` because
+the latter answers `127.0.1.1` on some distributions.
+
+### Choosing the rendezvous port
+
+```bash Command
+DIST_PORT=$(( 20000 + SLURM_JOB_ID % 5000 ))
+DIST_INIT_ADDR="${HEAD_IP}:${DIST_PORT}"
+```
+
+A fixed port collides as soon as two jobs share a node, so derive it from the
+job id. Stay below 32768: the kernel hands out ephemeral ports from there and
+may take yours before SGLang binds it. Leave at least eight free ports above it,
+because SGLang derives further endpoints from this port upwards when attention
+data parallelism is on.
+
+### Starting one process per node
+
+```bash Command
+export MODEL_PATH TP_SIZE NNODES DIST_INIT_ADDR HOST PORT
+
+srun --nodes="$NNODES" --ntasks="$NNODES" --ntasks-per-node=1 \
+    bash -c 'exec sglang serve \
+        --model-path "$MODEL_PATH" \
+        --tp-size "$TP_SIZE" \
+        --nnodes "$NNODES" \
+        --node-rank "$SLURM_NODEID" \
+        --dist-init-addr "$DIST_INIT_ADDR" \
+        --host "$HOST" \
+        --port "$PORT"' &
+SRUN_PID=$!
+```
+
+<Warning>
+The `srun` body is single-quoted on purpose. Double quotes would expand
+`$SLURM_NODEID` in the batch script, where it is always `0`, so every node would
+claim `--node-rank 0` and the process group would never form. Single quotes
+defer the expansion to each task, where `SLURM_NODEID` holds that node's index.
+</Warning>
+
+### Waiting for the server
+
+Only rank 0 serves HTTP. The other ranks load their shard and block, so probe
+the head node:
+
+```bash Command
+until curl -sf "http://${HEAD_IP}:${PORT}/health" >/dev/null; do
+    if ! kill -0 "$SRUN_PID" 2>/dev/null; then
+        echo "a rank exited before the server became healthy" >&2
+        exit 1
+    fi
+    sleep 15
+done
+```
+
+`/health` runs a one-token generation, so a 200 means every rank finished
+loading and the collectives work. Checking that the `srun` is still alive keeps
+a failed launch from looping until the walltime expires.
+
+## Batch and evaluation jobs
+
+The common cluster case is not a long-lived server but a job that computes a
+result and releases the GPUs. Start the server on loopback, wait for `/health`,
+run the evaluation, and exit with its status:
+
+```bash Command
+sglang serve --model-path "$MODEL_PATH" --tp-size "$TP_SIZE" \
+    --host 127.0.0.1 --port "$PORT" &
+SERVER_PID=$!
+trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
+
+until curl -sf "http://127.0.0.1:${PORT}/health" >/dev/null; do sleep 10; done
+
+sgl-eval run gsm8k --base-url "http://127.0.0.1:${PORT}/v1" --num-examples 200
+```
+
+See [Evaluating new models](/docs/developer_guide/evaluating_new_models) for the
+other suites. For throughput and latency instead of accuracy,
+`python3 -m sglang.benchmark.server_batch` launches its own server and exits
+when the sweep is done, so it needs no health loop.
+
+## Reaching a serving job
+
+Compute nodes are usually not routable from a workstation. Tunnel through the
+login node:
+
+```bash Command
+ssh -N -L 30000:<compute-node>:30000 <login-node>
+curl http://127.0.0.1:30000/v1/models
+```
+
+## Containers
+
+Many sites run SGLang from an image rather than a virtualenv. Only the command
+changes; the Slurm structure above stays the same.
+
+<CodeGroup>
+```bash Apptainer
+apptainer exec --nv \
+    --bind /shared/hf-cache:/hf-cache \
+    --env HF_HOME=/hf-cache \
+    /shared/images/sglang.sif \
+    sglang serve --model-path "$MODEL_PATH" --tp-size "$TP_SIZE"
+```
+
+```bash enroot/pyxis
+srun --container-image=/shared/images/sglang.sqsh \
+     --container-mounts=/shared/hf-cache:/hf-cache \
+     sglang serve --model-path "$MODEL_PATH" --tp-size "$TP_SIZE"
+```
+</CodeGroup>
+
+The container needs host networking so ranks on different nodes can reach each
+other. Apptainer uses the host network by default; `docker run` does not, and
+needs `--network host`.
+
+## Troubleshooting
+
+| Symptom | Cause to check first |
+| --- | --- |
+| Every rank stops at `Init torch distributed begin` | `--dist-init-addr` is not bindable on rank 0, or the fabric interface is not the default route. Pin `NCCL_SOCKET_IFNAME` and `GLOO_SOCKET_IFNAME`, and add `NCCL_DEBUG=INFO` |
+| `Could not reserve 0.0.0.0:30000 for the HTTP server` | Another job or a leftover server holds the port. Pass a different `--port` |
+| `dist_init_port at <port> is not available` | Same, for the rendezvous port. Derive it from the job id |
+| One rank cannot find the weights | `HF_HOME` or `--model-path` resolves to a node-local path. Both must exist on every node |
+| Job completes a second after it starts | Read the `.err` file: an unavailable `--gres`, a missing `--output` directory, or no `sglang` on PATH |
+| Out of memory during load | Lower `--mem-fraction-static`, and check that no stale process holds GPU memory on the node |
+
+The [examples/slurm README](https://github.com/sgl-project/sglang/tree/main/examples/slurm/README.md)
+expands each of these with the commands to confirm the diagnosis.
+
+## Related
+
+- [Multi-node deployment](/docs/references/multi_node_deployment/multi_node)
+- [Deploy on Kubernetes](/docs/references/multi_node_deployment/deploy_on_k8s)
+- [Server arguments](/docs/advanced_features/server_arguments)
