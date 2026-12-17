@@ -171,7 +171,11 @@ class Mm(msgspec.Struct):
     limit_mm_data_per_request: A[
         Optional[Union[str, Dict[str, int]]],
         Arg(
-            help='Limit the number of multimodal inputs per request. e.g. \'{"image": 1, "video": 1, "audio": 1}\'',
+            help='Limit the number of multimodal inputs per request. e.g. \'{"image": 1, "video": 1, "audio": 1}\'. '
+            "A request over a limit is rejected with a 400 before any media is "
+            "fetched. A modality left out is unlimited, except that images fall "
+            "back to the processor's IMAGE_NUM_LIMITATION where it sets one. A "
+            "video counts once, not once per decoded frame.",
             type_parser=json.loads,
         ),
     ] = None
