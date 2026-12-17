@@ -1,0 +1,774 @@
+<html xmlns:o="urn:schemas-microsoft-com:office:office"
+      xmlns:w="urn:schemas-microsoft-com:office:word"
+      xmlns="http://www.w3.org/TR/REC-html40">
+<head>
+<meta charset="utf-8">
+<meta name="ProgId" content="Word.Document">
+<meta name="Generator" content="Microsoft Word">
+<!--[if gte mso 9]><xml><w:WordDocument><w:View>Print</w:View></w:WordDocument></xml><![endif]-->
+<style>@page WordSection1 { size: 21cm 29.7cm; margin: 2cm; }
+ div.WordSection1 { page: WordSection1; }
+ body { font-family: Calibri, sans-serif; font-size: 11pt; }
+ pre { font-family: Consolas, monospace; font-size: 9pt; background: #f5f5f5;
+       border: 1pt solid #ddd; padding: 6pt; }
+ h1 { font-size: 20pt; }
+ h2 { font-size: 15pt; }
+ h3 { font-size: 12.5pt; }
+ h4 { font-size: 11pt; }
+ table { border-collapse: collapse; font-size: 10pt; }
+ td, th { border: 1pt solid #999999; padding: 3pt 5pt; vertical-align: top; }
+ th { background: #dde3ea; }
+ code { font-family: Consolas, monospace; font-size: 10pt; }
+ blockquote { border-left: 3pt solid #999999; margin-left: 12pt; padding-left: 10pt; }</style>
+<title>Add examples for running SGLang on Slurm</title>
+</head>
+<body><div class="WordSection1">
+
+<h1>Add examples for running SGLang on Slurm</h1>
+<h2>Contents</h2>
+<ul>
+<li>Summary</li>
+<li>Background</li>
+<li>&nbsp;&nbsp;&nbsp;&nbsp;What Slurm is, for readers who have not used it</li>
+<li>&nbsp;&nbsp;&nbsp;&nbsp;How SGLang maps onto an allocation</li>
+<li>&nbsp;&nbsp;&nbsp;&nbsp;What the repository had before this branch</li>
+<li>Root cause / motivation</li>
+<li>Code walkthrough — before</li>
+<li>&nbsp;&nbsp;&nbsp;&nbsp;<code>docs/docs/references/multi_node_deployment/multi_node.mdx:78</code></li>
+<li>&nbsp;&nbsp;&nbsp;&nbsp;<code>docs/docs.json:1134</code></li>
+<li>&nbsp;&nbsp;&nbsp;&nbsp;<code>examples/</code></li>
+<li>Code walkthrough — after</li>
+<li>&nbsp;&nbsp;&nbsp;&nbsp;<code>examples/slurm/serve_single_node.sh:15</code></li>
+<li>&nbsp;&nbsp;&nbsp;&nbsp;<code>examples/slurm/serve_multi_node.sh:92</code></li>
+<li>&nbsp;&nbsp;&nbsp;&nbsp;<code>examples/slurm/offline_eval.sh:54</code></li>
+<li>&nbsp;&nbsp;&nbsp;&nbsp;<code>docs/docs/references/multi_node_deployment/multi_node.mdx:81</code></li>
+<li>&nbsp;&nbsp;&nbsp;&nbsp;Flag verification</li>
+<li>Flowcharts</li>
+<li>&nbsp;&nbsp;&nbsp;&nbsp;Diagram 1 — Slurm job topology and the request path</li>
+<li>&nbsp;&nbsp;&nbsp;&nbsp;Diagram 2 — Single-node versus multi-node launch sequence</li>
+<li>&nbsp;&nbsp;&nbsp;&nbsp;Diagram 3 — Before versus after</li>
+<li>Behavioural contract</li>
+<li>Testing and verification</li>
+<li>&nbsp;&nbsp;&nbsp;&nbsp;What was run</li>
+<li>&nbsp;&nbsp;&nbsp;&nbsp;What was not run, and why</li>
+<li>&nbsp;&nbsp;&nbsp;&nbsp;What a reviewer with a cluster should run</li>
+<li>Risk, blast radius and rollback</li>
+<li>References</li>
+<li>Files changed</li>
+</ul>
+<h2 id="summary">Summary</h2>
+<p>Upstream issue 3244 asks for examples of running SGLang on Slurm clusters. Until now the repository had a single inline Slurm snippet inside one documentation page and nothing under <code>examples/</code>, and that snippet expanded <code>$SLURM_NODEID</code> in the wrong shell, so every node claimed <code>--node-rank 0</code>. This branch adds a self-contained <code>examples/slurm/</code> directory with three commented <code>sbatch</code> scripts (single-node serving, multi-node tensor-parallel serving, batch evaluation) and a README covering prerequisites, container runtimes and the failures people actually hit; adds a <code>docs/docs/references/multi_node_deployment/slurm.mdx</code> page registered in the site navigation; and repairs the rank-expansion and bind-address defects in the existing snippet.</p>
+<table border="1" cellpadding="4" cellspacing="0" width="100%">
+<thead><tr>
+<th>Field</th>
+<th>Value</th>
+</tr></thead><tbody>
+<tr>
+<td>Issue</td>
+<td>sgl-project/sglang#3244 — <code>[Feature] Add examples for running SGLang on Slurm</code></td>
+</tr>
+<tr>
+<td>Upstream link</td>
+<td>https://github.com/sgl-project/sglang/issues/3244</td>
+</tr>
+<tr>
+<td>Related</td>
+<td>sgl-project/sglang#3206, sgl-project/sglang#29991 (closed, not merged)</td>
+</tr>
+<tr>
+<td>Branch</td>
+<td><code>doc/issue-3244-slurm-examples</code></td>
+</tr>
+<tr>
+<td>Type</td>
+<td>Doc</td>
+</tr>
+<tr>
+<td>Affected modules</td>
+<td><code>examples/slurm/</code> (new), <code>docs/docs/references/multi_node_deployment/</code>, <code>docs/docs.json</code></td>
+</tr>
+<tr>
+<td>Runtime code changed</td>
+<td>None</td>
+</tr>
+</tbody></table>
+<h2 id="background">Background</h2>
+<h3 id="what-slurm-is-for-readers-who-have-not-used-it">What Slurm is, for readers who have not used it</h3>
+<p>Slurm is the batch scheduler most HPC clusters use to hand out compute nodes. Three of its concepts matter here.</p>
+<ul>
+<li><b>The allocation.</b> <code>sbatch script.sh</code> queues a job. The resource request lives in <code>#SBATCH</code> lines at the top of the script, which <code>sbatch</code> parses before the shell ever reaches them (to the shell they are comments). When the scheduler grants the allocation, the script runs <b>once</b>, on the first node of the allocation — the "batch host".</li>
+<li><b>The job step.</b> <code>srun &lt;command&gt;</code> inside an allocation starts a job step: the same command on every node, or every task, at the same time. Slurm sets <code>SLURM_NODEID</code> and <code>SLURM_PROCID</code> separately in each copy, so each copy can tell which rank it is. This is the only way to get a process onto the second and later nodes of an allocation.</li>
+<li><b>The environment.</b> <code>sbatch</code> copies the submitting shell's environment into the job by default, which is how <code>HF_TOKEN</code> and friends reach the compute node. <code>SLURM_JOB_NODELIST</code> holds the allocated nodes in a compressed form (<code>node[01-04]</code>), which <code>scontrol show hostnames</code> expands.</li>
+</ul>
+<h3 id="how-sglang-maps-onto-an-allocation">How SGLang maps onto an allocation</h3>
+<p>SGLang runs <b>one server process per node</b>. That process starts one scheduler subprocess per local GPU itself, which is why the Slurm task count must equal the node count and not the GPU count. <code>python/sglang/srt/entrypoints/engine.py</code> makes this explicit:</p>
+<pre><code class="language-python"># python/sglang/srt/entrypoints/engine.py:2135
+    parallel = get_parallel()
+    nnodes = parallel.nnodes
+    pp_size_per_node = max(parallel.pp_size // nnodes, 1)
+    nnodes_per_pp_rank = max(nnodes // parallel.pp_size, 1)</code></pre>
+<p>and, a few lines down, gives each node <code>tp_size // nnodes</code> tensor-parallel ranks. Two nodes of eight GPUs therefore means <code>--tp-size 16 --nnodes 2</code>.</p>
+<p>The processes find each other through a <i>rendezvous</i>: rank 0 opens a TCP listener and every other rank connects to it, after which <code>torch.distributed</code> builds the process group and NCCL takes over for the collectives. The listener address is <code>--dist-init-addr</code>:</p>
+<pre><code class="language-python"># python/sglang/srt/distributed/bootstrap.py:267
+    elif get_parallel().dist_init_addr:
+        na = NetworkAddress.parse(get_parallel().dist_init_addr)
+        dist_init_method = na.to_tcp()</code></pre>
+<p>Because rank 0 <i>binds</i> that address, it has to be an address rank 0 can bind locally. A hostname that resolves to a management alias the node cannot bind produces a job that hangs until the ten-minute socket timeout expires. The same constraint already appears, with the same reasoning, in the repository's own Slurm CI launcher:</p>
+<pre><code class="language-bash"># scripts/ci/slurm/launch_mi355x.sh:1312
+# Resolve a node's IP. When a cross-node dist NIC is named (wide engines set
+# $DIST_NIC to the recipe's dist_socket_ifname), read the address off that
+# interface on the node itself -- the multi-node dist-init-addr must be a
+# LOCALLY-BINDABLE IP (torch-dist + tokenizer ZMQ bind to it), and a node's
+# forward DNS can be stale/point at a non-local mgmt alias (observed: a decode
+# root whose hostname resolved to an unpingable IP, ZMQ bind =&gt; "Cannot assign
+# requested address"). Fall back to Slurm's NodeAddr, then DNS.</code></pre>
+<p>Only rank 0 serves HTTP. Higher ranks load their shard and block:</p>
+<pre><code class="language-python"># python/sglang/srt/entrypoints/engine.py:1298
+        if get_parallel().node_rank &gt;= 1:
+            # Non-zero-rank nodes do not run tokenizer processes.
+            scheduler_init_result.wait_for_ready()</code></pre>
+<p>So a client always talks to the first node of the allocation, and <code>--host</code> and <code>--port</code> only matter there.</p>
+<h3 id="what-the-repository-had-before-this-branch">What the repository had before this branch</h3>
+<ul>
+<li><code>scripts/ci/slurm/</code> — Slurm launchers for nightly CI. <code>launch_amd_ci_mi35x.sh</code> submits with <code>sbatch</code>, <code>launch_mi355x.sh</code> drives multi-node prefill/decode deployments, and <code>launch_gb200.sh</code> delegates to NVIDIA's external <code>srtctl</code>. These are CI infrastructure: they assume specific clusters, container images and recipe files, and none of them is copy-pasteable by a user.</li>
+<li><code>docs/docs/references/multi_node_deployment/multi_node.mdx</code> — one "Multi-Node Inference on SLURM" section with a single <code>sbatch</code> script, contributed in 2025.</li>
+<li><code>examples/</code> — twelve subdirectories, none of them about schedulers.</li>
+</ul>
+<h2 id="root-cause-motivation">Root cause / motivation</h2>
+<p>The issue is explicit that one example is not enough:</p>
+<blockquote><p>This has long been discussed. We want to add examples for how to run SGLang on slurm systems. Here is one example for dpsk model. But we need more definitely.</p></blockquote>
+<p>The referenced issue 3206 is where the demand is visible. A user asked for a DeepSeek recipe "to run into a slurm cluster and singularity container", another posted a working two-node script, and a third then spent four comments failing to reproduce it. The failure they posted is exactly the rendezvous problem described above:</p>
+<pre><code class="language-text">[2025-02-03 15:26:27 TP13] Init torch distributed begin.
+[2025-02-03 15:26:27 TP12] Init torch distributed begin.
+...
+[E203 15:35:17.529429965 socket.cpp:1011] [c10d] The client socket has timed out
+after 600000ms while trying to connect to (atn2b02n08.petrobras.biz, 5000).</code></pre>
+<p>A maintainer closed 3206 with "Someone has long been interested in slurm examples. We will add this in our docs." Four contributors then volunteered on 3244 between September 2025 and February 2026, and a fifth opened sgl-project/sglang#29991 in July 2026, which was closed without merging. Nothing landed.</p>
+<p>Three concrete gaps:</p>
+<ol>
+<li><b>No <code>examples/</code> entry at all.</b> Everything a user can copy lives inside a docs page, so there is no file to <code>sbatch</code> and no place for the batch-job and single-node cases.</li>
+<li><b>The one existing example does not work as written.</b> <code>$SLURM_NODEID</code> is expanded by the <code>sbatch</code> script's shell, where it is <code>0</code> on the batch host, so both nodes are launched with <code>--node-rank 0</code>. The server also keeps the default <code>--host 127.0.0.1</code> while the script then probes <code>$HEAD_NODE:30000</code> from outside the loopback interface, so the readiness loop can never succeed.</li>
+<li><b>Nothing explains the failure modes.</b> The rendezvous address, the interface selection and the shared-filesystem requirement are the three things that break multi-node jobs, and none of them was written down outside a CI script comment.</li>
+</ol>
+<h2 id="code-walkthrough-before">Code walkthrough — before</h2>
+<h3 id="docs-docs-references-multi-node-deployment-multi-node-mdx-78"><code>docs/docs/references/multi_node_deployment/multi_node.mdx:78</code></h3>
+<p>The whole launch step, as it was on <code>main</code>:</p>
+<pre><code class="language-bash"># Launch the model server on each node using SLURM
+srun --ntasks=2 --nodes=2 --output="SLURM_Logs/%x_%j_node$SLURM_NODEID.out" \
+    --error="SLURM_Logs/%x_%j_node$SLURM_NODEID.err" \
+    python3 -m sglang.launch_server \
+    --model-path "$model" \
+    --grammar-backend "xgrammar" \
+    --tp "$tp_size" \
+    --dist-init-addr "$NCCL_INIT_ADDR" \
+    --nnodes 2 \
+    --node-rank "$SLURM_NODEID" &amp;</code></pre>
+<p>Four problems, in order of severity:</p>
+<ul>
+<li><b>Line 87, <code>--node-rank "$SLURM_NODEID"</code>.</b> The double-quoted <code>srun</code> argument list is expanded by the <code>sbatch</code> script's own shell before <code>srun</code> ever runs. On the batch host <code>SLURM_NODEID</code> is <code>0</code>, so both tasks receive <code>--node-rank 0</code>. Rank 1 never joins and the job hangs at the rendezvous.</li>
+<li><b>Lines 79-80, <code>%x_%j_node$SLURM_NODEID.out</code>.</b> Same expansion, so both tasks write to the same file and interleave.</li>
+<li><b>Line 81, <code>python3 -m sglang.launch_server</code>.</b> Still supported, but it now prints a <code>UserWarning</code> naming <code>sglang serve</code> as the recommended entry point (<code>python/sglang/launch_server.py:60</code>).</li>
+<li><b>Missing <code>--host</code>.</b> <code>host</code> defaults to <code>127.0.0.1</code> (<code>python/sglang/srt/arg_groups/fields/serving.py:74</code>), so the readiness loop on line 90, <code>nc -z "$HEAD_NODE" 30000</code>, connects to the node's external address and is refused forever.</li>
+</ul>
+<p><code>--grammar-backend "xgrammar"</code> is redundant rather than wrong: the resolution hook already defaults it to <code>xgrammar</code>.</p>
+<pre><code class="language-python"># python/sglang/srt/arg_groups/serving_hook.py:253
+def handle_grammar_backend(server_args: Any):
+    cfg = resolving_view(server_args)
+    if cfg.grammar_backend is None:</code></pre>
+<h3 id="docs-docs-json-1134"><code>docs/docs.json:1134</code></h3>
+<p>The navigation group that the new page has to join:</p>
+<pre><code class="language-json">                "pages": [
+                  "docs/references/multi_node_deployment/multi_node_index",
+                  "docs/references/multi_node_deployment/multi_node",
+                  "docs/references/multi_node_deployment/deploy_on_k8s",
+                  "docs/references/multi_node_deployment/lws_pd/lws_pd_deploy",
+                  "docs/references/multi_node_deployment/rbg_pd/deepseekv32_pd",
+                  "docs/basic_usage/aws_sagemaker"
+                ]</code></pre>
+<p>A page that is not listed here is reachable only by URL.</p>
+<h3 id="examples"><code>examples/</code></h3>
+<pre><code class="language-text">examples/
+├── assets/          chat_template/   checkpoint_engine/
+├── frontend_language/   monitoring/   plugins/
+├── profiler/        runtime/         sagemaker/
+└── usage/           watermark/</code></pre>
+<p>No scheduler examples, and no top-level <code>examples/README.md</code>, so a new subdirectory with its own README follows the existing convention (<code>examples/monitoring/README.md</code>, <code>examples/runtime/README.md</code>).</p>
+<h2 id="code-walkthrough-after">Code walkthrough — after</h2>
+<h3 id="examples-slurm-serve-single-node-sh-15"><code>examples/slurm/serve_single_node.sh:15</code></h3>
+<p>The resource request names the two facts that confuse people most:</p>
+<pre><code class="language-bash">#SBATCH --nodes=1
+#SBATCH --ntasks-per-node=1
+#SBATCH --cpus-per-task=16
+#SBATCH --gres=gpu:1                   # EDIT ME: number of GPUs on this node</code></pre>
+<p>One task per node even on a multi-GPU node, because the server process fans out to the GPUs itself. <code>EDIT ME</code> marks every value that is site-specific: <code>--gres</code>, <code>--time</code>, <code>--partition</code> and <code>--account</code>. <code>--output</code> writes into the submit directory rather than a subdirectory, because <code>sbatch</code> refuses a job whose output directory does not already exist — a failure that looks like the job silently never starting.</p>
+<p>The tensor-parallel size follows the allocation rather than a second hard-coded number, so <code>--gres</code> is the only place the GPU count is written:</p>
+<pre><code class="language-bash"># examples/slurm/serve_single_node.sh:38
+TP_SIZE="${TP_SIZE:-${SLURM_GPUS_ON_NODE:-1}}"</code></pre>
+<p>Slurm sets <code>SLURM_GPUS_ON_NODE</code> from the GRES it actually granted. A script that asked the reader to keep <code>--gres=gpu:4</code> and <code>--tp-size 4</code> in step would fail at startup the first time someone edited one and not the other.</p>
+<p>A single-node job needs no <code>srun</code>: the batch script already runs on the allocated node.</p>
+<pre><code class="language-bash"># examples/slurm/serve_single_node.sh:74
+sglang serve \
+    --model-path "$MODEL_PATH" \
+    --tp-size "$TP_SIZE" \
+    --host "$HOST" \
+    --port "$PORT" &amp;
+SERVER_PID=$!</code></pre>
+<p><code>--host</code> defaults to <code>0.0.0.0</code> in the script so the login node can reach the server, which is the whole point of a serving job. The server runs in the background so the script can wait on <code>/health</code> and then issue a real request, proving in the job log that the deployment works end to end.</p>
+<h3 id="examples-slurm-serve-multi-node-sh-92"><code>examples/slurm/serve_multi_node.sh:92</code></h3>
+<p>Before anything expensive happens, three guards reject a request that cannot work: a <code>TP_SIZE</code> that is not divisible by the node count (<code>serve_multi_node.sh:53</code>), a task count that is not one per node (<code>serve_multi_node.sh:60</code>), and a loopback <code>HOST</code>, which would leave rank 0 unreachable and the whole multi-node job pointless (<code>serve_multi_node.sh:67</code>). Failing in the first second of the allocation is much cheaper than failing after a thirty-minute checkpoint load.</p>
+<p>Resolving the head node, which is where the upstream reports go wrong:</p>
+<pre><code class="language-bash">mapfile -t NODES &lt; &lt;(scontrol show hostnames "$SLURM_JOB_NODELIST")
+HEAD_NODE="${NODES[0]}"</code></pre>
+<p>Slurm numbers tasks in the order this list expands, so <code>NODES[0]</code> is the node whose task gets <code>SLURM_NODEID=0</code>, which is SGLang's rank 0.</p>
+<pre><code class="language-bash"># examples/slurm/serve_multi_node.sh:103
+if [[ -n "${SGLANG_DIST_IFNAME:-}" ]]; then
+    HEAD_IP="$(srun --nodes=1 --ntasks=1 --nodelist="$HEAD_NODE" \
+        ip -4 -o addr show "$SGLANG_DIST_IFNAME" \
+        | awk 'NR == 1 { split($4, a, "/"); print a[1] }')"
+else
+    # --all-ip-addresses never reports loopback, unlike --ip-address, which on
+    # some distributions answers 127.0.1.1 from /etc/hosts.
+    HEAD_IP="$(srun --nodes=1 --ntasks=1 --nodelist="$HEAD_NODE" \
+        hostname --all-ip-addresses | awk '{ print $1 }')"
+fi
+
+if [[ -z "$HEAD_IP" || "$HEAD_IP" == 127.* ]]; then
+    echo "[sglang] resolved head node ${HEAD_NODE} to '${HEAD_IP}', which is not a usable address" &gt;&amp;2
+    echo "[sglang] set SGLANG_DIST_IFNAME to the cross-node interface and resubmit" &gt;&amp;2
+    exit 1
+fi</code></pre>
+<p>Three decisions here:</p>
+<ul>
+<li>The address is read <b>on the head node</b>, through a one-task <code>srun</code> step, not resolved from the batch host. That is what <code>scripts/ci/slurm/launch_mi355x.sh</code> does, for the reason quoted in <i>Background</i>: the address must be bindable where rank 0 runs.</li>
+<li><code>hostname --all-ip-addresses</code> rather than <code>--ip-address</code>, because the latter reports <code>127.0.1.1</code> on Debian-family hosts that put the hostname in <code>/etc/hosts</code>.</li>
+<li><code>SGLANG_DIST_IFNAME</code> is the escape hatch for nodes with both a slow management NIC and a fast fabric. Pinning it also tells the reader which interface to pin <code>NCCL_SOCKET_IFNAME</code> and <code>GLOO_SOCKET_IFNAME</code> to.</li>
+</ul>
+<p>The loopback check exists because a wrong address here produces a ten-minute silent hang rather than an error, which is precisely what issue 3206 reported.</p>
+<p>Port selection:</p>
+<pre><code class="language-bash"># examples/slurm/serve_multi_node.sh:125
+DIST_PORT="${DIST_PORT:-$(( 20000 + SLURM_JOB_ID % 5000 ))}"
+DIST_INIT_ADDR="${HEAD_IP}:${DIST_PORT}"</code></pre>
+<p>A fixed rendezvous port collides as soon as two jobs share a node, so it is derived from the job id. The 20000-24999 window is below 32768, where the kernel's ephemeral range usually starts; SGLang applies the same reasoning when it picks a port itself:</p>
+<pre><code class="language-python"># python/sglang/srt/utils/network.py:245
+def get_free_port_below_ephemeral(low=22000, high=29999, attempts=64):
+    """Free port under the kernel ephemeral range (32768+ by default), for a
+    port that a child process binds only later."""</code></pre>
+<p>The window also leaves room above the chosen port, because under attention data parallelism SGLang derives further ZeroMQ endpoints from <code>dist_init_port + 1</code> upwards (<code>python/sglang/srt/server_args.py:998</code>).</p>
+<p>The launch itself:</p>
+<pre><code class="language-bash"># examples/slurm/serve_multi_node.sh:143
+export MODEL_PATH TP_SIZE NNODES DIST_INIT_ADDR HOST PORT HF_HOME
+
+LOG_DIR="${LOG_DIR:-sglang-logs}"
+mkdir -p "$LOG_DIR"
+
+srun --nodes="$NNODES" --ntasks="$NNODES" --ntasks-per-node=1 \
+    --output="${LOG_DIR}/%x-%j-node%t.out" \
+    --error="${LOG_DIR}/%x-%j-node%t.err" \
+    bash -c 'exec sglang serve \
+        --model-path "$MODEL_PATH" \
+        --tp-size "$TP_SIZE" \
+        --nnodes "$NNODES" \
+        --node-rank "$SLURM_NODEID" \
+        --dist-init-addr "$DIST_INIT_ADDR" \
+        --host "$HOST" \
+        --port "$PORT" \
+        --trust-remote-code' &amp;
+SRUN_PID=$!</code></pre>
+<p>The body is <b>single-quoted</b>, which is the fix for the defect in the existing docs example. Single quotes defer every expansion to the task's own shell, where <code>SLURM_NODEID</code> holds that node's index; the values the task needs are exported instead of interpolated. <code>exec</code> replaces the wrapper shell so Slurm signals reach the server directly. <code>%t</code> in the <code>srun</code> output pattern gives each task its own log, using Slurm's own substitution rather than a shell variable.</p>
+<p>The readiness wait probes rank 0 and gives up if a rank dies:</p>
+<pre><code class="language-bash"># examples/slurm/serve_multi_node.sh:174
+until curl -sf "http://${HEAD_IP}:${PORT}/health" &gt;/dev/null; do
+    if ! kill -0 "$SRUN_PID" 2&gt;/dev/null; then
+        echo "[sglang] a rank exited before the server became healthy; see ${LOG_DIR}/" &gt;&amp;2
+        exit 1
+    fi</code></pre>
+<p><code>/health</code> runs a one-token generation by default (<code>python/sglang/srt/entrypoints/http_server.py:785</code>), so a 200 proves every rank finished loading and the collectives work, not merely that a socket is open. The liveness check on <code>$SRUN_PID</code> turns a failed launch into a fast failure instead of a job that loops until the walltime expires.</p>
+<h3 id="examples-slurm-offline-eval-sh-54"><code>examples/slurm/offline_eval.sh:54</code></h3>
+<p>The batch case binds loopback, because nothing outside the job needs to reach the server:</p>
+<pre><code class="language-bash">sglang serve \
+    --model-path "$MODEL_PATH" \
+    --tp-size "$TP_SIZE" \
+    --host "$HOST" \
+    --port "$PORT" &amp;
+SERVER_PID=$!</code></pre>
+<p>with <code>HOST</code> defaulting to <code>127.0.0.1</code>, and the evaluation command taken verbatim from the repository's own contribution guide:</p>
+<pre><code class="language-bash">rc=0
+sgl-eval run gsm8k \
+    --base-url "http://${HOST}:${PORT}/v1" \
+    --num-examples "$NUM_EXAMPLES" || rc=$?</code></pre>
+<p><code>|| rc=$?</code> keeps <code>set -e</code> from killing the script on a failing evaluation, so the <code>EXIT</code> trap can still shut the server down and the job can exit with the evaluation's own status. That is what makes the job usable from a pipeline: <code>sacct -j &lt;jobid&gt; -o ExitCode</code> then reports whether the model passed.</p>
+<h3 id="docs-docs-references-multi-node-deployment-multi-node-mdx-81"><code>docs/docs/references/multi_node_deployment/multi_node.mdx:81</code></h3>
+<p>The existing example is repaired in place and points at the new page:</p>
+<pre><code class="language-bash"># Launch the model server on each node using SLURM.
+# The command is single-quoted so that $SLURM_NODEID expands inside each task,
+# where it holds that node's index. Double quotes would expand it here, in the
+# batch script, where it is always 0, and every node would claim --node-rank 0.
+# srun's own %t in --output does the same job for the per-node log names.
+export model tp_size NCCL_INIT_ADDR
+srun --ntasks=2 --nodes=2 --output="SLURM_Logs/%x_%j_node%t.out" \
+    --error="SLURM_Logs/%x_%j_node%t.err" \
+    bash -c 'exec sglang serve \
+    --model-path "$model" \
+    --tp-size "$tp_size" \
+    --dist-init-addr "$NCCL_INIT_ADDR" \
+    --nnodes 2 \
+    --node-rank "$SLURM_NODEID" \
+    --host 0.0.0.0' &amp;</code></pre>
+<p>The comment is deliberately long: this is the one mistake every hand-written Slurm launcher makes, and the symptom (a silent hang) does not point at the cause. <code>--grammar-backend "xgrammar"</code> is dropped as verified-redundant, and <code>--tp</code> becomes the canonical <code>--tp-size</code>.</p>
+<h3 id="flag-verification">Flag verification</h3>
+<p><code>examples/slurm/README.md</code> closes with a table mapping every SGLang flag the scripts use to the file and line that defines it. Flags are no longer declared inline in <code>server_args.py</code>; <code>ServerArgs</code> assembles namespaces from <code>python/sglang/srt/arg_groups/fields/</code> (<code>server_args.py:591</code>) and registers them with argparse in <code>ServerArgs.add_cli_args</code> (<code>server_args.py:406</code>), where a field named <code>tp_size</code> becomes <code>--tp-size</code>:</p>
+<pre><code class="language-python"># python/sglang/srt/arg_groups/arg_utils.py:291
+def _field_to_cli_name(name: str) -&gt; str:
+    """Convert a field name like ``model_path`` to ``--model-path``."""
+    return "--" + name.replace("_", "-")</code></pre>
+<table border="1" cellpadding="4" cellspacing="0" width="100%">
+<thead><tr>
+<th>Flag</th>
+<th>Defined at</th>
+<th>Notes</th>
+</tr></thead><tbody>
+<tr>
+<td><code>--model-path</code></td>
+<td><code>arg_groups/fields/model.py:73</code></td>
+<td>Alias <code>--model</code></td>
+</tr>
+<tr>
+<td><code>--trust-remote-code</code></td>
+<td><code>arg_groups/fields/model.py:128</code></td>
+<td>Default <code>False</code></td>
+</tr>
+<tr>
+<td><code>--download-dir</code></td>
+<td><code>arg_groups/fields/model.py:441</code></td>
+<td></td>
+</tr>
+<tr>
+<td><code>--host</code></td>
+<td><code>arg_groups/fields/serving.py:74</code></td>
+<td>Default <code>127.0.0.1</code></td>
+</tr>
+<tr>
+<td><code>--port</code></td>
+<td><code>arg_groups/fields/serving.py:75</code></td>
+<td>Default <code>30000</code></td>
+</tr>
+<tr>
+<td><code>--api-key</code></td>
+<td><code>arg_groups/fields/serving.py:171</code></td>
+<td></td>
+</tr>
+<tr>
+<td><code>--dist-init-addr</code></td>
+<td><code>arg_groups/fields/parallel.py:37</code></td>
+<td>Alias <code>--nccl-init-addr</code></td>
+</tr>
+<tr>
+<td><code>--nnodes</code></td>
+<td><code>arg_groups/fields/parallel.py:48</code></td>
+<td>Default <code>1</code></td>
+</tr>
+<tr>
+<td><code>--node-rank</code></td>
+<td><code>arg_groups/fields/parallel.py:49</code></td>
+<td>Default <code>0</code></td>
+</tr>
+<tr>
+<td><code>--tp-size</code></td>
+<td><code>arg_groups/fields/parallel.py:50</code></td>
+<td>Alias <code>--tensor-parallel-size</code></td>
+</tr>
+<tr>
+<td><code>--attn-dp-size</code></td>
+<td><code>arg_groups/fields/parallel.py:86</code></td>
+<td>Alias <code>--attention-data-parallel-size</code></td>
+</tr>
+<tr>
+<td><code>--mem-fraction-static</code></td>
+<td><code>arg_groups/fields/schedule.py:42</code></td>
+<td></td>
+</tr>
+</tbody></table>
+<p>Two findings came out of this pass and changed what the documentation says:</p>
+<ul>
+<li><code>--tp</code> and <code>--dp</code> are <b>not</b> declared flags. They work today only through argparse's prefix abbreviation, since <code>--tp-size</code> and <code>--dp-size</code> happen to be the only options starting with those strings. The new material uses the declared spellings.</li>
+<li><code>--dp-size</code> above 1 is rejected outright when <code>nnodes</code> is not 1, so multi-node data parallelism is <code>--attn-dp-size</code>, not <code>--dp-size</code>.</li>
+</ul>
+<pre><code class="language-python"># python/sglang/srt/arg_groups/validation_hook.py:462
+    assert not (cfg.dp_size &gt; 1 and cfg.nnodes != 1), (
+        "multi-node data-parallel replicas are not supported; use attention DP "
+        "(--attn-dp-size) across nodes"
+    )</code></pre>
+<p>The companion constraint, at <code>validation_hook.py:399</code>, is that <code>tp_size * pp_size</code> must be divisible by <code>nnodes</code>; <code>serve_multi_node.sh</code> checks the <code>tp_size</code> half of it before submitting any work.</p>
+<h2 id="flowcharts">Flowcharts</h2>
+<h3 id="diagram-1-slurm-job-topology-and-the-request-path">Diagram 1 — Slurm job topology and the request path</h3>
+
+<p><b>Diagram 1. Slurm job topology and the request path.</b></p>
+<table border="1" cellpadding="5" cellspacing="0" width="100%">
+<tr><td bgcolor="#dde3ea" valign="top"><p>Login node &#8212; you run <i>sbatch</i>; your client later curls rank 0</p></td></tr>
+<tr><td colspan="1" align="center"><p>&#8595;&nbsp;queue the job&nbsp;&#8595;</p></td></tr>
+<tr><td bgcolor="#dceeff" valign="top"><p>slurmctld &#8212; scheduler and queue</p></td></tr>
+<tr><td colspan="1" align="center"><p>&#8595;&nbsp;grant nodes, run the batch script once, on node 0&nbsp;&#8595;</p></td></tr>
+<tr><td bgcolor="#dde3ea"><p><b>Allocation: 2 nodes x 8 GPUs</b></p>
+<table border="1" cellpadding="5" cellspacing="0" width="100%">
+<tr>
+<td bgcolor="#dde3ea" width="50%" valign="top"><p><b>Node 0 = batch host = rank 0</b></p></td>
+<td bgcolor="#dde3ea" width="50%" valign="top"><p><b>Node 1 = rank 1</b></p></td>
+</tr>
+<tr>
+<td bgcolor="#eef2f7" valign="top"><p>the sbatch script runs here: resolve HEAD_IP, pick DIST_PORT, srun, then wait on /health</p></td>
+<td bgcolor="#eef2f7" valign="top"><p>&#8212;</p></td>
+</tr>
+<tr><td colspan="2" align="center"><p>&#8595;&nbsp;srun, one task per node&nbsp;&#8595;</p></td></tr>
+<tr>
+<td bgcolor="#dceeff" valign="top"><p>sglang serve --node-rank 0<br/>--dist-init-addr HEAD_IP:DIST_PORT</p></td>
+<td bgcolor="#dceeff" valign="top"><p>sglang serve --node-rank 1<br/>--dist-init-addr HEAD_IP:DIST_PORT</p></td>
+</tr>
+<tr><td colspan="2" align="center" bgcolor="#fff4cc"><p>&#8594;&nbsp;TCP rendezvous at
+HEAD_IP:DIST_PORT&nbsp;&#8592;<br/>rank 0 binds it, rank 1 connects to it</p></td></tr>
+<tr><td colspan="2" align="center"><p>&#8595;&nbsp;torch.distributed process group, then NCCL collectives over the fabric&nbsp;&#8595;</p></td></tr>
+<tr>
+<td bgcolor="#eef2f7" valign="top"><p>8 scheduler subprocesses<br/>TP ranks 0-7</p></td>
+<td bgcolor="#eef2f7" valign="top"><p>8 scheduler subprocesses<br/>TP ranks 8-15</p></td>
+</tr>
+<tr><td colspan="2" align="center"><p>&#8595;&nbsp;rank 0 starts the API once its ranks are ready&nbsp;&#8595;</p></td></tr>
+<tr>
+<td bgcolor="#dceeff" valign="top"><p>HTTP server on HOST:PORT<br/>only rank 0 runs this</p></td>
+<td bgcolor="#eef2f7" valign="top"><p>&#8212;&nbsp;no HTTP server; this rank loads its shard and blocks</p></td>
+</tr>
+</table>
+</td></tr>
+<tr><td align="center"><p>&#8593;&nbsp;client requests arrive at rank 0, and responses
+return the same way&nbsp;&#8593;</p></td></tr>
+</table>
+<p>The scheduler grants the allocation and runs the batch script once, on node 0.
+That script is the only place that knows the whole topology: it resolves the head
+node's bindable address, picks a collision-free rendezvous port, and uses one
+<i>srun</i> to put one SGLang process on each node. Rank 0 binds the rendezvous
+listener, rank 1 connects to it, and once both have checked in
+<i>torch.distributed</i> forms the process group that NCCL then uses for the
+per-token collectives. Only rank 0 starts an HTTP server, which is why every
+client request, and every <i>ssh -L</i> tunnel, must point at the first node.</p>
+
+<p><i>Mermaid source for this diagram:</i></p>
+<pre>flowchart TB
+    subgraph login["Login node"]
+        user["You: sbatch serve_multi_node.sh"]
+        client["Client: curl or ssh -L tunnel"]
+    end
+
+    ctld["slurmctld&lt;br/&gt;scheduler and queue"]
+
+    subgraph alloc["Allocation: 2 nodes x 8 GPUs, granted by the scheduler"]
+        subgraph head["Node 0 = batch host = SGLang rank 0"]
+            batch["The sbatch script itself&lt;br/&gt;resolves HEAD_IP, picks DIST_PORT,&lt;br/&gt;runs srun, waits on /health"]
+            s0["sglang serve --node-rank 0&lt;br/&gt;--dist-init-addr HEAD_IP:DIST_PORT"]
+            http["HTTP server on HOST:PORT&lt;br/&gt;only rank 0 runs this"]
+            g0["8 scheduler subprocesses&lt;br/&gt;TP ranks 0-7"]
+        end
+        subgraph worker["Node 1 = SGLang rank 1"]
+            s1["sglang serve --node-rank 1&lt;br/&gt;--dist-init-addr HEAD_IP:DIST_PORT"]
+            g1["8 scheduler subprocesses&lt;br/&gt;TP ranks 8-15"]
+        end
+    end
+
+    user --&gt;|"queue the job"| ctld
+    ctld --&gt;|"grant nodes, run the script once"| batch
+    batch --&gt;|"srun: one task per node"| s0
+    batch --&gt;|"srun: one task per node"| s1
+    s0 --&gt; g0
+    s1 --&gt; g1
+    s0 -.-&gt;|"binds the rendezvous listener"| rdv(["TCP rendezvous&lt;br/&gt;HEAD_IP:DIST_PORT"])
+    s1 -.-&gt;|"connects to the rendezvous"| rdv
+    rdv ==&gt;|"torch.distributed process group,&lt;br/&gt;then NCCL collectives over the fabric"| g1
+    rdv ==&gt; g0
+    s0 --&gt; http
+    client --&gt;|"POST /v1/chat/completions"| http
+    http --&gt;|"tokens back"| client</pre>
+<p><b>Reading it.</b> You submit from the login node; <code>slurmctld</code> queues the request and, when nodes free up, runs the script once on the first allocated node. That script is the only place that knows the whole topology, so it resolves the head node's bindable address and a collision-free rendezvous port, then uses one <code>srun</code> to put one SGLang process on each node. Rank 0 binds the rendezvous listener and rank 1 connects to it; once every rank has checked in, <code>torch.distributed</code> forms the process group and NCCL carries the per-token collectives over the fabric for the rest of the job. Only rank 0 starts an HTTP server, so every client request enters through the first node, which is also why an <code>ssh -L</code> tunnel must point there.</p>
+<h3 id="diagram-2-single-node-versus-multi-node-launch-sequence">Diagram 2 — Single-node versus multi-node launch sequence</h3>
+
+<p><b>Diagram 2. Single-node versus multi-node launch sequence.</b></p>
+<table border="1" cellpadding="6" cellspacing="0" width="100%">
+<tr>
+<td bgcolor="#dde3ea" width="50%" valign="top"><p><b>Single node: serve_single_node.sh</b></p></td>
+<td bgcolor="#dde3ea" width="50%" valign="top"><p><b>Multi node: serve_multi_node.sh</b></p></td>
+</tr>
+<tr>
+<td valign="top"><table border="1" cellpadding="4" cellspacing="0" width="100%">
+<tr><td bgcolor="#eef2f7" valign="top"><p>sbatch queues the job</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#eef2f7" valign="top"><p>script runs on the one allocated node</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#eef2f7" valign="top"><p>env setup, HF_HOME, HF_TOKEN check</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#dceeff" valign="top"><p>sglang serve --tp-size N --host 0.0.0.0 --port PORT</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#dceeff" valign="top"><p>wait on 127.0.0.1:PORT/health</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#dceeff" valign="top"><p>one real request, then hold the allocation until walltime</p></td></tr>
+</table></td>
+<td valign="top"><table border="1" cellpadding="4" cellspacing="0" width="100%">
+<tr><td bgcolor="#eef2f7" valign="top"><p>sbatch queues the job</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#eef2f7" valign="top"><p>script runs on the batch host</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#eef2f7" valign="top"><p>env setup, HF_HOME, HF_TOKEN check</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#fff4cc" valign="top"><p>guards: tp_size divisible by nnodes, one task per node, HOST not loopback</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#fff4cc" valign="top"><p>expand SLURM_JOB_NODELIST; HEAD_NODE = first entry</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#fff4cc" valign="top"><p>one-task srun on HEAD_NODE reads its locally bindable address</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#fff4cc" valign="top"><p>reject an empty or loopback address</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#fff4cc" valign="top"><p>DIST_PORT = 20000 + jobid mod 5000</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#fff4cc" valign="top"><p>srun, one task per node; single-quoted body defers SLURM_NODEID to each task</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#dceeff" valign="top"><p>wait on HEAD_IP:PORT/health; abort if a rank dies</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#dceeff" valign="top"><p>one real request, then hold the allocation until walltime</p></td></tr>
+</table></td>
+</tr>
+</table>
+<table border="1" cellpadding="4" cellspacing="0">
+<tr><td bgcolor="#eef2f7"><p>&nbsp;&nbsp;&nbsp;</p></td><td><p>stage both scripts share</p></td></tr>
+<tr><td bgcolor="#fff4cc"><p>&nbsp;&nbsp;&nbsp;</p></td><td><p>extra stage, all about the rendezvous</p></td></tr>
+<tr><td bgcolor="#dceeff"><p>&nbsp;&nbsp;&nbsp;</p></td><td><p>launch and verification stage</p></td></tr>
+</table>
+<p>The two paths share their first three stages and their last two. Everything the
+multi-node script inserts between them &#8212; the three guards, the node-list
+expansion, the on-node address probe with its loopback rejection, the
+job-id-derived port, and the single-quoted <i>srun</i> body
+&#8212; exists to produce one correct <i>--dist-init-addr</i> and one distinct
+<i>--node-rank</i> per node. A single-node job needs none of it: there is no
+second rank, so SGLang picks a loopback rendezvous port itself and the batch
+script launches the server directly, without <i>srun</i>. The batch-evaluation
+script follows the single-node shape, replacing the last two stages with
+&#8220;run the evaluation, shut the server down, exit with its status&#8221;.</p>
+
+<p><i>Mermaid source for this diagram:</i></p>
+<pre>flowchart LR
+    subgraph single["Single node: serve_single_node.sh"]
+        direction TB
+        a1["sbatch queues the job"] --&gt; a2["script runs on the one node"]
+        a2 --&gt; a3["env setup, HF_HOME, HF_TOKEN check"]
+        a3 --&gt; a4["sglang serve --tp-size N&lt;br/&gt;--host 0.0.0.0 --port PORT"]
+        a4 --&gt; a5["wait on 127.0.0.1/health"]
+        a5 --&gt; a6["one real request, then hold&lt;br/&gt;the allocation until walltime"]
+    end
+
+    subgraph multi["Multi node: serve_multi_node.sh"]
+        direction TB
+        b1["sbatch queues the job"] --&gt; b2["script runs on the batch host"]
+        b2 --&gt; b3["env setup, HF_HOME, HF_TOKEN check"]
+        b3 --&gt; b4["guards: tp_size divisible by nnodes,&lt;br/&gt;one task per node, HOST not loopback"]
+        b4 --&gt; b5["expand SLURM_JOB_NODELIST,&lt;br/&gt;HEAD_NODE = first entry"]
+        b5 --&gt; b6["one-task srun on HEAD_NODE&lt;br/&gt;reads its bindable IP"]
+        b6 --&gt; b7["reject empty or loopback IP"]
+        b7 --&gt; b8["DIST_PORT = 20000 + jobid mod 5000"]
+        b8 --&gt; b9["srun, one task per node,&lt;br/&gt;single-quoted body so&lt;br/&gt;SLURM_NODEID expands per task"]
+        b9 --&gt; b10["wait on HEAD_IP/health,&lt;br/&gt;abort if a rank dies"]
+        b10 --&gt; b11["one real request, then hold&lt;br/&gt;the allocation until walltime"]
+    end
+
+    single -.-&gt;|"every extra stage exists&lt;br/&gt;to get the rendezvous right"| multi</pre>
+<p><b>Reading it.</b> The two paths share their first three stages and their last two. Everything the multi-node script adds — the three guards, the node-list expansion, the on-node address probe with its loopback rejection, and the job-id-derived port — exists to produce one correct <code>--dist-init-addr</code> and one distinct <code>--node-rank</code> per node. A single-node job needs none of it: there is no second rank, so SGLang picks a loopback rendezvous port itself and the batch script can launch the server directly without <code>srun</code>. The batch-evaluation script follows the single-node shape, replacing the final two stages with "run the evaluation, shut the server down, exit with its status".</p>
+<h3 id="diagram-3-before-versus-after">Diagram 3 — Before versus after</h3>
+
+<p><b>Diagram 3. Before versus after.</b></p>
+<table border="1" cellpadding="6" cellspacing="0" width="100%">
+<tr>
+<td bgcolor="#dde3ea" width="47%" valign="top"><p><b>Before</b></p></td>
+<td bgcolor="#dde3ea" width="6%" valign="top"><p><b>&#8594;</b></p></td>
+<td bgcolor="#dde3ea" width="47%" valign="top"><p><b>After</b></p></td>
+</tr>
+<tr>
+<td valign="top"><table border="1" cellpadding="4" cellspacing="0" width="100%">
+<tr><td bgcolor="#eef2f7" valign="top"><p>docs .../multi_node.mdx: one inline SLURM snippet</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#fff4cc" valign="top"><p>--node-rank expanded on the batch host, so both nodes claim rank 0</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#fff4cc" valign="top"><p>no --host, so the readiness loop can never connect</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#eef2f7" valign="top"><p>examples/: no scheduler examples</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#eef2f7" valign="top"><p>failure modes recorded only in scripts/ci/slurm/ comments</p></td></tr>
+</table></td>
+<td align="center" valign="middle"><p>this<br/>branch<br/>&#8594;</p></td>
+<td valign="top"><table border="1" cellpadding="4" cellspacing="0" width="100%">
+<tr><td bgcolor="#dceeff" valign="top"><p>examples/slurm/: serve_single_node.sh, serve_multi_node.sh, offline_eval.sh, README.md</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#dceeff" valign="top"><p>docs .../slurm.mdx, registered in docs.json and multi_node_index</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#dceeff" valign="top"><p>multi_node.mdx snippet repaired: quoted srun body, %t logs, --host</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#eef2f7" valign="top"><p>README: prerequisites, HF_TOKEN, containers, six failure modes</p></td></tr>
+<tr><td align="center"><p>&#8595;</p></td></tr>
+<tr><td bgcolor="#eef2f7" valign="top"><p>flag table tied to its defining line</p></td></tr>
+</table></td>
+</tr>
+</table>
+<p>Before, the only user-facing Slurm material was one snippet with two defects
+that both present as a hang, and the knowledge needed to debug them lived in
+comments inside CI scripts. After, there is a directory you can <i>sbatch</i>, a
+docs page that explains the model and is reachable from the sidebar, a repaired
+snippet in the page that already existed, and a flag table that ties every
+documented flag back to its definition so the next reader can re-verify it
+against a newer release.</p>
+
+<p><i>Mermaid source for this diagram:</i></p>
+<pre>flowchart TB
+    subgraph before["Before"]
+        direction TB
+        d1["docs .../multi_node.mdx&lt;br/&gt;one inline SLURM snippet"]
+        d2["node-rank expanded on the batch host,&lt;br/&gt;so both nodes claim rank 0"]
+        d3["no --host, so the readiness loop&lt;br/&gt;can never connect"]
+        d4["examples/: no scheduler examples"]
+        d5["failure modes documented only in&lt;br/&gt;scripts/ci/slurm/ comments"]
+        d1 --&gt; d2
+        d1 --&gt; d3
+    end
+
+    subgraph after["After"]
+        direction TB
+        e1["examples/slurm/&lt;br/&gt;serve_single_node.sh&lt;br/&gt;serve_multi_node.sh&lt;br/&gt;offline_eval.sh&lt;br/&gt;README.md"]
+        e2["docs .../slurm.mdx&lt;br/&gt;registered in docs.json nav&lt;br/&gt;and multi_node_index"]
+        e3["multi_node.mdx snippet repaired:&lt;br/&gt;single-quoted srun body, %t logs,&lt;br/&gt;--host 0.0.0.0, sglang serve"]
+        e4["README: prerequisites, HF_TOKEN,&lt;br/&gt;containers, six failure modes&lt;br/&gt;with the commands to confirm each"]
+        e5["flag table: every flag mapped to&lt;br/&gt;its arg_groups/fields line"]
+        e1 --&gt; e4
+        e1 --&gt; e5
+        e2 --&gt; e1
+    end
+
+    before ==&gt;|"this branch"| after</pre>
+<p><b>Reading it.</b> Before, the only user-facing Slurm material was one snippet with two defects that both present as a hang, and the knowledge needed to debug them lived in comments inside CI scripts. After, there is a directory you can <code>sbatch</code>, a docs page that explains the model and is reachable from the sidebar, a repaired snippet in the page that already existed, and a flag table that ties every documented flag back to its definition so the next reader can re-verify it against a newer release.</p>
+<h2 id="behavioural-contract">Behavioural contract</h2>
+<p>What callers may rely on after this change:</p>
+<ul>
+<li><code>examples/slurm/*.sh</code> are plain <code>sbatch</code> scripts. They read configuration from the environment (<code>MODEL_PATH</code>, <code>TP_SIZE</code>, <code>GPUS_PER_NODE</code>, <code>HOST</code>, <code>PORT</code>, <code>HF_HOME</code>, <code>HF_TOKEN</code>, <code>HEALTH_TIMEOUT</code>, <code>DIST_PORT</code>, <code>LOG_DIR</code>, <code>SGLANG_DIST_IFNAME</code>, <code>SGLANG_ENV_SETUP</code>, <code>NUM_EXAMPLES</code>) and fall back to documented defaults, so <code>MODEL_PATH=... sbatch examples/slurm/serve_single_node.sh</code> works without editing the file. The <code>#SBATCH</code> lines marked <code>EDIT ME</code> do have to be edited.</li>
+<li><code>offline_eval.sh</code> exits with the evaluation's own status, so <code>sacct -j &lt;jobid&gt; -o ExitCode</code> distinguishes a failed model from a failed job.</li>
+<li>The serving scripts hold the allocation until the walltime expires or a rank dies, and shut the server down through an <code>EXIT</code> trap either way.</li>
+<li>The flag table in <code>examples/slurm/README.md</code> is a claim about this commit's tree. Flags move between namespace files; re-grep the field name rather than trusting the line number after a rebase.</li>
+</ul>
+<p>What callers may <b>not</b> rely on:</p>
+<ul>
+<li>No runtime behaviour changes. No file under <code>python/</code>, <code>sgl-router/</code>, <code>rust/</code> or <code>scripts/</code> is touched, so no flag, default or code path moves.</li>
+<li>The scripts are not a cluster-portability guarantee. Partition names, account strings, GPU request syntax (<code>--gres=gpu:N</code> versus <code>--gpus-per-node=N</code>), module systems and container runtimes differ per site, and the README says so rather than pretending otherwise.</li>
+<li><code>scripts/ci/slurm/</code> keeps its current role as CI infrastructure. It is cited as precedent, not promoted to a user-facing example.</li>
+</ul>
+<p>Intentionally left unchanged:</p>
+<ul>
+<li>The rest of the existing <code>multi_node.mdx</code> Slurm snippet, including <code>#SBATCH --partition="lmsys.org"</code>, the <code>nc -z</code> readiness loop and the contributor attribution. Only the two defects and the deprecated entry point were touched.</li>
+<li><code>docs/docs/references/multi_node_deployment/multi_node.mdx</code> keeps its <code>metatags</code> frontmatter style; the new page uses <code>title</code> plus <code>description</code>, which is the form <code>docs/AGENTS.md</code> requires.</li>
+</ul>
+<h2 id="testing-and-verification">Testing and verification</h2>
+<h3 id="what-was-run">What was run</h3>
+<ul>
+<li><code>bash -n</code> on all three scripts — clean.</li>
+<li><b>Stubbed end-to-end dry runs.</b> <code>scontrol</code>, <code>srun</code>, <code>curl</code>, <code>sglang</code>, <code>nvidia-smi</code> and <code>sgl-eval</code> were replaced with stubs on <code>PATH</code> and the scripts were run with a synthetic Slurm environment (<code>SLURM_JOB_ID</code>, <code>SLURM_JOB_NUM_NODES</code>, <code>SLURM_JOB_NODELIST=node[01-02]</code>, <code>SLURM_NTASKS</code>). Confirmed:</li>
+<ul>
+<li><code>serve_multi_node.sh</code> expands the node list, selects <code>node01</code> as head, resolves <code>10.0.0.1</code>, derives <code>DIST_PORT=23456</code> from job id <code>123456</code>, fans out through <code>srun</code> with the body unexpanded, waits on <code>/health</code>, issues the request and exits 0.</li>
+<li>The <code>SGLANG_DIST_IFNAME</code> branch resolves the address from <code>ip -4 -o addr show</code> instead.</li>
+<li>A head address of <code>127.0.0.1</code> is rejected with a pointer to <code>SGLANG_DIST_IFNAME</code>, exit 1.</li>
+<li><code>TP_SIZE=16</code> with three nodes is rejected, exit 1.</li>
+<li><code>SLURM_NTASKS=16</code> on two nodes is rejected, exit 1.</li>
+<li><code>HOST=127.0.0.1</code> is rejected, exit 1.</li>
+<li><code>SLURM_GPUS_ON_NODE=4</code> on two nodes yields <code>tp_size=8</code> without any edit to the script.</li>
+<li><code>serve_single_node.sh</code> launches, waits, requests and exits 0, and picks up <code>tp_size=4</code> from <code>SLURM_GPUS_ON_NODE=4</code>.</li>
+<li><code>offline_eval.sh</code> exits 0 on a passing evaluation, propagates exit 3 from a failing one, and exits 1 when the server dies before becoming healthy.</li>
+</ul>
+<li><b>Deferred-expansion check.</b> The exact <code>bash -c</code> body from <code>serve_multi_node.sh</code> was run with <code>SLURM_NODEID</code> set to <code>0</code> and <code>1</code> in turn; it produced <code>--node-rank 0</code> and <code>--node-rank 1</code> with an identical <code>--dist-init-addr</code>, which is the property the single quoting exists to guarantee.</li>
+<li><b>Flag verification.</b> Every flag in the new material was grepped in <code>python/sglang/srt/arg_groups/fields/</code> and the line recorded in the README table. <code>--tp</code> and <code>--dp</code> were found <i>not</i> to be declared flags and were replaced with <code>--tp-size</code> and <code>--attn-dp-size</code>. Endpoint names (<code>/health</code>, <code>/ready</code>, <code>/v1/chat/completions</code>, <code>/v1/models</code>) were checked against <code>python/sglang/srt/entrypoints/http_server.py</code>. Error strings quoted in the README were copied from <code>python/sglang/srt/utils/network.py:142</code> and <code>python/sglang/srt/entrypoints/http_server.py:3262</code> rather than invented.</li>
+<li><code>/workshop/tools/run-precommit.sh</code> on every changed and added file — all hooks pass, including <code>check-shebang-scripts-are-executable</code> (the three <code>.sh</code> files carry mode 0755) and <code>codespell</code>.</li>
+<li><code>json.load</code> on <code>docs/docs.json</code> after the navigation edit, and <code>git diff</code> to confirm the only change is the single added page entry.</li>
+</ul>
+<h3 id="what-was-not-run-and-why">What was not run, and why</h3>
+<ul>
+<li><b>No Slurm.</b> This sandbox has no scheduler, so <code>sbatch</code>, <code>srun</code> and <code>scontrol</code> were stubbed. The scripts' control flow, guards and quoting are verified; their interaction with a real controller is not. In particular the one-task <code>srun</code> address probe inside an allocation, the <code>%t</code> output pattern and signal propagation through <code>srun</code> are reasoned from the Slurm interface and from <code>scripts/ci/slurm/launch_mi355x.sh</code>, not executed.</li>
+<li><b>No GPU, and <code>sglang</code> is not installed.</b> Two CPUs and about 7 GB of RAM cannot host the package, let alone a model, so no server was launched and no flag was passed to a real parser. Flag names and semantics come from reading <code>arg_groups/fields/</code> and the argparse registration, not from <code>--help</code> output.</li>
+<li><b><code>sgl-eval</code> was not executed.</b> It is a pinned third-party dependency (<code>python/pyproject.toml:224</code>, <code>sgl-eval==0.1.3</code>) and is not installed here. The command form is copied verbatim from <code>docs/docs/developer_guide/contribution_guide.mdx:93</code> and <code>docs/docs/developer_guide/evaluating_new_models.mdx:30</code>.</li>
+<li><b>No docs build.</b> <code>mint validate</code> and <code>mint broken-links</code> need the Mintlify CLI and network access. The navigation entry and the link targets were checked by hand against <code>docs/docs.json</code> and the files on disk.</li>
+</ul>
+<h3 id="what-a-reviewer-with-a-cluster-should-run">What a reviewer with a cluster should run</h3>
+<pre><code class="language-bash"># Single node, one GPU
+MODEL_PATH=Qwen/Qwen3-8B TP_SIZE=1 sbatch examples/slurm/serve_single_node.sh
+
+# Two nodes of eight GPUs
+MODEL_PATH=deepseek-ai/DeepSeek-R1 sbatch examples/slurm/serve_multi_node.sh
+tail -f sglang-logs/*node0.out
+
+# Batch evaluation; check `sacct -j &lt;jobid&gt; -o ExitCode` afterwards
+MODEL_PATH=Qwen/Qwen3-8B sbatch examples/slurm/offline_eval.sh</code></pre>
+<p>Each needs its <code>#SBATCH --partition</code>, <code>--account</code> and <code>--gres</code> lines edited first. Worth confirming specifically: that <code>--node-rank</code> differs per node in the per-node logs, that the derived <code>DIST_PORT</code> is free, and that a job on a cluster with several NICs still rendezvouses without <code>SGLANG_DIST_IFNAME</code>.</p>
+<pre><code class="language-bash"># Documentation checks, in docs/
+mint validate
+mint broken-links --check-anchors --check-redirects</code></pre>
+<h2 id="risk-blast-radius-and-rollback">Risk, blast radius and rollback</h2>
+<p><b>Blast radius.</b> Documentation and examples only. No Python, Rust, CUDA, CI workflow or dependency pin is touched, so no hardware backend, model or serving path is affected and nothing in CI exercises the changed files. The one change with any reach is the <code>docs/docs.json</code> navigation entry: a typo there would fail the Mintlify build, which is why the file was re-parsed as JSON and diffed after editing.</p>
+<p><b>Residual risk.</b></p>
+<ul>
+<li>The scripts cannot be executed against a real scheduler here. The highest remaining uncertainty is site-specific <code>srun</code> behaviour: whether a nested one-task step is permitted inside an allocation on a given configuration, and whether <code>--gres</code> inheritance by that step is what the site expects.</li>
+<li><code>hostname --all-ip-addresses</code> returns addresses in no defined order on a multi-homed node. The script takes the first and rejects loopback, which is correct on single-fabric nodes and may pick the wrong NIC otherwise; <code>SGLANG_DIST_IFNAME</code> is the documented remedy and the README says when to reach for it.</li>
+<li><code>sgl-eval</code>'s CLI is a third-party surface pinned at <code>0.1.3</code>. If it changes, <code>offline_eval.sh</code> and the two existing docs pages that use the same command all break together.</li>
+<li>Line numbers in the flag table drift when <code>arg_groups/fields/</code> is edited. The README states the field name next to each flag so a reader can re-grep.</li>
+</ul>
+<p><b>Rollback.</b> Revert the commit. <code>examples/slurm/</code> and <code>docs/docs/references/multi_node_deployment/slurm.mdx</code> disappear, the <code>docs/docs.json</code> entry and the <code>multi_node_index.mdx</code> bullet go with them, and <code>multi_node.mdx</code> returns to its previous snippet. Nothing depends on these files, so no follow-up is needed. To keep the new material but restore the old snippet, revert only the <code>multi_node.mdx</code> hunk.</p>
+<h2 id="references">References</h2>
+<ul>
+<li>Upstream issue: <a href="https://github.com/sgl-project/sglang/issues/3244">sgl-project/sglang#3244</a> — <code>[Feature] Add examples for running SGLang on Slurm</code>, labels <code>documentation</code>, <code>good first issue</code>, <code>help wanted</code>.</li>
+<li>Related issue: <a href="https://github.com/sgl-project/sglang/issues/3206">sgl-project/sglang#3206</a> — <code>[Feature] Improve Multi-node recipe to run inference</code>, the source of the user-contributed two-node script and of the <code>c10d</code> timeout report.</li>
+<li>Related pull request: <a href="https://github.com/sgl-project/sglang/pull/29991">sgl-project/sglang#29991</a> — an earlier attempt at the same issue, closed without merging.</li>
+<li>Repository precedent: <code>scripts/ci/slurm/launch_mi355x.sh</code>, <code>scripts/ci/slurm/launch_amd_ci_mi35x.sh</code>, <code>scripts/ci/slurm/amd_ci_job_mi35x.sh</code>.</li>
+<li>Flag definitions: <code>python/sglang/srt/arg_groups/fields/</code>, <code>python/sglang/srt/server_args.py</code>, <code>python/sglang/srt/arg_groups/arg_utils.py</code>, <code>python/sglang/srt/arg_groups/validation_hook.py</code>.</li>
+<li>Runtime behaviour: <code>python/sglang/srt/distributed/bootstrap.py</code>, <code>python/sglang/srt/entrypoints/engine.py</code>, <code>python/sglang/srt/entrypoints/http_server.py</code>, <code>python/sglang/srt/utils/network.py</code>.</li>
+<li>Conventions: <code>docs/AGENTS.md</code>, <code>docs/docs/developer_guide/contribution_guide.mdx</code>, <code>examples/monitoring/README.md</code>, <code>examples/runtime/README.md</code>.</li>
+<li>Repo skills: none applied. The skills library at <code>.agents/skills/</code> covers kernels, tests, environment variables and refactors; no skill covers documentation or examples.</li>
+</ul>
+<h2 id="files-changed">Files changed</h2>
+<table border="1" cellpadding="4" cellspacing="0" width="100%">
+<thead><tr>
+<th>Path</th>
+<th>Change</th>
+</tr></thead><tbody>
+<tr>
+<td><code>examples/slurm/serve_single_node.sh</code></td>
+<td>New, mode 0755</td>
+</tr>
+<tr>
+<td><code>examples/slurm/serve_multi_node.sh</code></td>
+<td>New, mode 0755</td>
+</tr>
+<tr>
+<td><code>examples/slurm/offline_eval.sh</code></td>
+<td>New, mode 0755</td>
+</tr>
+<tr>
+<td><code>examples/slurm/README.md</code></td>
+<td>New</td>
+</tr>
+<tr>
+<td><code>docs/docs/references/multi_node_deployment/slurm.mdx</code></td>
+<td>New</td>
+</tr>
+<tr>
+<td><code>docs/docs.json</code></td>
+<td>One navigation entry added</td>
+</tr>
+<tr>
+<td><code>docs/docs/references/multi_node_deployment/multi_node_index.mdx</code></td>
+<td>One bullet added</td>
+</tr>
+<tr>
+<td><code>docs/docs/references/multi_node_deployment/multi_node.mdx</code></td>
+<td>Snippet repaired, pointer added</td>
+</tr>
+<tr>
+<td><code>contrib-docs/issue-3244-slurm-examples/</code></td>
+<td>This doc section</td>
+</tr>
+</tbody></table>
+</div></body>
+</html>

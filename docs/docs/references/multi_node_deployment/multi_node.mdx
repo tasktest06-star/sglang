@@ -39,6 +39,9 @@ Please refer to [DeepSeek documents for reference](/cookbook/autoregressive/Deep
 
 This example showcases how to serve SGLang server across multiple nodes by SLURM. Submit the following job to the SLURM cluster.
 
+For single-node, multi-node and batch-evaluation job scripts with the
+cluster-specific parts marked, see [Running SGLang on Slurm](/docs/references/multi_node_deployment/slurm).
+
 ```bash Command
 #!/bin/bash -l
 
@@ -75,18 +78,25 @@ HEAD_NODE=$(scontrol show hostname "$SLURM_NODELIST" | head -n 1)
 NCCL_INIT_ADDR="${HEAD_NODE}:8000"
 echo "[INFO] NCCL_INIT_ADDR: $NCCL_INIT_ADDR"
 
-# Launch the model server on each node using SLURM
-srun --ntasks=2 --nodes=2 --output="SLURM_Logs/%x_%j_node$SLURM_NODEID.out" \
-    --error="SLURM_Logs/%x_%j_node$SLURM_NODEID.err" \
-    python3 -m sglang.launch_server \
+# Launch the model server on each node using SLURM.
+# The command is single-quoted so that $SLURM_NODEID expands inside each task,
+# where it holds that node's index. Double quotes would expand it here, in the
+# batch script, where it is always 0, and every node would claim --node-rank 0.
+# srun's own %t in --output does the same job for the per-node log names.
+export model tp_size NCCL_INIT_ADDR
+srun --ntasks=2 --nodes=2 --output="SLURM_Logs/%x_%j_node%t.out" \
+    --error="SLURM_Logs/%x_%j_node%t.err" \
+    bash -c 'exec sglang serve \
     --model-path "$model" \
-    --grammar-backend "xgrammar" \
-    --tp "$tp_size" \
+    --tp-size "$tp_size" \
     --dist-init-addr "$NCCL_INIT_ADDR" \
     --nnodes 2 \
-    --node-rank "$SLURM_NODEID" &
+    --node-rank "$SLURM_NODEID" \
+    --host 0.0.0.0' &
 
-# Wait for the NCCL server to be ready on port 30000
+# Wait for the HTTP server on rank 0 to be ready on its default port 30000.
+# --host 0.0.0.0 above is what makes it reachable under the node's own name;
+# the default 127.0.0.1 would only answer from inside the node.
 while ! nc -z "$HEAD_NODE" 30000; do
     sleep 1
     echo "[INFO] Waiting for $HEAD_NODE:30000 to accept connections"
