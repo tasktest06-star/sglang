@@ -1,0 +1,946 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Issue 9889 — remove torch.nonzero() where it forces a host-device sync</title>
+<style>
+:root {
+  --bg: #ffffff; --fg: #1b1f24; --muted: #57606a; --rule: #d8dee4;
+  --code-bg: #f6f8fa; --code-fg: #1b1f24; --accent: #0550ae; --accent-bg: #ddf4ff;
+  --warn-bg: #fff8c5; --warn-rule: #d4a72c;
+  --kw: #cf222e; --str: #0a3069; --com: #6e7781; --fn: #8250df;
+  --host: #d9e2f3; --host-rule: #2a4b8d; --dev: #d9ead3; --dev-rule: #38761d;
+  --stall: #f6d5d5; --stall-rule: #aa3333;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117; --fg: #e6edf3; --muted: #9198a1; --rule: #30363d;
+    --code-bg: #161b22; --code-fg: #e6edf3; --accent: #4493f8; --accent-bg: #121d2f;
+    --warn-bg: #272115; --warn-rule: #9e6a03;
+    --kw: #ff7b72; --str: #a5d6ff; --com: #8b949e; --fn: #d2a8ff;
+    --host: #1c2b4a; --host-rule: #6e8fd4; --dev: #1b3320; --dev-rule: #6fbf73;
+    --stall: #3d1d1d; --stall-rule: #e07a7a;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto; padding: 2rem 1.25rem 6rem; max-width: 58rem;
+  background: var(--bg); color: var(--fg);
+  font: 16px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+}
+h1 { font-size: 1.85rem; line-height: 1.25; margin: 0 0 0.4rem; }
+h2 { font-size: 1.35rem; margin: 2.6rem 0 0.7rem; padding-bottom: 0.3rem; border-bottom: 1px solid var(--rule); }
+h3 { font-size: 1.08rem; margin: 1.8rem 0 0.5rem; }
+h4 { font-size: 0.97rem; margin: 1.3rem 0 0.4rem; color: var(--muted); text-transform: none; }
+p, li { margin: 0.6rem 0; }
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+code {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  font-size: 0.86em; background: var(--code-bg); padding: 0.12em 0.34em; border-radius: 4px;
+}
+pre {
+  background: var(--code-bg); color: var(--code-fg); border: 1px solid var(--rule);
+  border-radius: 6px; padding: 0.85rem 1rem; overflow-x: auto; font-size: 0.84rem; line-height: 1.55;
+}
+pre code { background: none; padding: 0; font-size: inherit; }
+.kw { color: var(--kw); } .str { color: var(--str); } .com { color: var(--com); font-style: italic; } .fn { color: var(--fn); }
+table { border-collapse: collapse; width: 100%; margin: 1rem 0; font-size: 0.87rem; }
+th, td { border: 1px solid var(--rule); padding: 0.45rem 0.6rem; text-align: left; vertical-align: top; }
+th { background: var(--code-bg); font-weight: 600; }
+td code, th code { font-size: 0.86em; }
+blockquote {
+  margin: 1rem 0; padding: 0.1rem 1rem; border-left: 4px solid var(--rule); color: var(--muted);
+}
+.note {
+  background: var(--warn-bg); border: 1px solid var(--warn-rule); border-left-width: 4px;
+  border-radius: 5px; padding: 0.7rem 1rem; margin: 1.2rem 0;
+}
+.toc {
+  background: var(--code-bg); border: 1px solid var(--rule); border-radius: 6px;
+  padding: 0.9rem 1.2rem; margin: 1.6rem 0 2rem;
+}
+.toc h2 { margin: 0 0 0.4rem; font-size: 1rem; border: none; padding: 0; }
+.toc ol { margin: 0; padding-left: 1.4rem; }
+.toc li { margin: 0.18rem 0; }
+figure { margin: 1.6rem 0; }
+figure svg { width: 100%; height: auto; display: block; }
+figcaption { font-size: 0.85rem; color: var(--muted); margin-top: 0.5rem; font-style: italic; }
+.svgtext { font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: var(--fg); }
+.svgtext-b { font: 600 12px -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--fg); }
+.svgtext-s { font: 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: var(--muted); }
+.b-host { fill: var(--host); stroke: var(--host-rule); stroke-width: 1.4; }
+.b-dev { fill: var(--dev); stroke: var(--dev-rule); stroke-width: 1.4; }
+.b-stall { fill: var(--stall); stroke: var(--stall-rule); stroke-width: 2; }
+.b-lane { fill: none; stroke: var(--rule); stroke-width: 1.2; stroke-dasharray: 5 4; }
+.edge { stroke: var(--fg); stroke-width: 1.4; fill: none; }
+.edge-dim { stroke: var(--muted); stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; }
+.verdict { font-weight: 600; white-space: nowrap; }
+hr { border: none; border-top: 1px solid var(--rule); margin: 2.5rem 0; }
+.small { font-size: 0.85rem; color: var(--muted); }
+</style>
+</head>
+<body>
+
+<h1>Issue 9889 — remove <code>torch.nonzero()</code> where it forces a host-device sync</h1>
+<p class="small">Branch <code>perf/issue-9889-remove-nonzero-host-sync</code> &middot; upstream
+<a href="https://github.com/sgl-project/sglang/issues/9889">sgl-project/sglang#9889</a></p>
+
+<nav class="toc">
+<h2>Contents</h2>
+<ol>
+<li><a href="#summary">Summary</a></li>
+<li><a href="#background">Background</a></li>
+<li><a href="#root-cause">Root cause and motivation</a>
+  <ul><li><a href="#survey">Call-site survey and verdicts</a></li></ul></li>
+<li><a href="#before">Code walkthrough — before</a></li>
+<li><a href="#after">Code walkthrough — after</a></li>
+<li><a href="#flowcharts">Flowcharts</a></li>
+<li><a href="#contract">Behavioural contract</a></li>
+<li><a href="#testing">Testing and verification</a></li>
+<li><a href="#risk">Risk, blast radius and rollback</a></li>
+<li><a href="#references">References</a></li>
+</ol>
+</nav>
+
+<h2 id="summary">1. Summary</h2>
+<p>Upstream issue <a href="https://github.com/sgl-project/sglang/issues/9889">sgl-project/sglang#9889</a>
+asks whether three <code>torch.nonzero()</code> call sites force a host-device
+synchronization, and tells contributors to verify before editing: "if it doesn't force a
+sync, then updating it will do nothing and using some more advanced pytorch operations
+might be even more overhead. So edit the code judiciously." This branch is the audit that
+instruction asks for. It surveys all 83 <code>nonzero</code> / <code>argwhere</code> /
+<code>flatnonzero</code> call sites under <code>python/sglang/srt/</code>, classifies each
+against four tests (device, consumer, path temperature, rewrite cost), and finds that
+<strong>none of them qualifies for a rewrite</strong>. The code change is therefore two
+inline comments that record, next to the two surviving call sites from the issue, why they
+are host-side and must stay host-side. No behaviour changes.</p>
+
+<table>
+<tr><th>Field</th><th>Value</th></tr>
+<tr><td>Issue</td><td>sgl-project/sglang#9889 — <code>[Performance] Remove instances of torch.nonzero() where appropriate</code></td></tr>
+<tr><td>Upstream link</td><td><a href="https://github.com/sgl-project/sglang/issues/9889">https://github.com/sgl-project/sglang/issues/9889</a></td></tr>
+<tr><td>Branch</td><td><code>perf/issue-9889-remove-nonzero-host-sync</code></td></tr>
+<tr><td>Type</td><td>Perf (analysis; documentation-only code change)</td></tr>
+<tr><td>Affected modules</td><td><code>python/sglang/srt/configs/janus_pro.py</code>, <code>python/sglang/srt/models/phi4mm_utils.py</code></td></tr>
+<tr><td>Labels</td><td><code>good first issue</code>, <code>performance</code></td></tr>
+</table>
+
+<h2 id="background">2. Background</h2>
+
+<h3>What a host-device synchronization is</h3>
+<p>A CUDA stream is a queue. When Python calls <code>tensor_a + tensor_b</code> on CUDA
+tensors, the host does not compute anything: it appends a kernel launch to the stream and
+returns immediately. The device drains the queue at its own pace. That asynchrony is what
+lets one Python thread keep a GPU busy — while the device runs step <em>N</em>, the host is
+already building step <em>N+1</em>.</p>
+<p>A <strong>host-device synchronization</strong> (a "sync", or a "stall") is any point
+where the host thread has to stop and wait for the device to catch up. While it waits it
+enqueues nothing, so if the queue runs dry the device idles too. In a serving loop that
+runs tens of small kernels per forward, a handful of syncs per step is enough to turn a
+GPU-bound workload into a host-bound one.</p>
+
+<h3>Why a data-dependent output shape forces the host to wait</h3>
+<p>Most PyTorch operators have an output shape that is a pure function of the <em>input
+shapes</em>. <code>torch.add(x, y)</code> on two <code>[1024, 8]</code> tensors produces
+<code>[1024, 8]</code>; the host knows that without looking at a single value. It can
+allocate the output buffer, enqueue the kernel, and move on.</p>
+<p><code>torch.nonzero(mask)</code> is different. Its output is
+<code>[K, mask.ndim]</code> where <code>K</code> is the number of true elements — and
+<code>K</code> is a property of the <em>values</em>, which live in device memory and may not
+even have been computed yet, because the kernel that produced <code>mask</code> is still
+sitting in the queue.</p>
+<p>PyTorch cannot return a tensor whose <code>.shape</code> is unknown.
+<code>mask.shape</code> is read by Python, by the next operator's shape checks, and by the
+allocator. So the only thing <code>nonzero</code> can do is:</p>
+<ol>
+<li>enqueue a kernel that counts the true elements,</li>
+<li>copy that single integer back to the host,</li>
+<li><strong>block the host thread until that copy lands</strong>, which means waiting for
+every kernel already queued ahead of it,</li>
+<li>allocate a <code>[K, ndim]</code> buffer, and</li>
+<li>enqueue the kernel that fills it.</li>
+</ol>
+<p>Step 3 is the sync. Nothing about <code>nonzero</code> itself is slow; the cost is that
+the host stops pipelining. The same reasoning applies to <code>torch.argwhere</code> (an
+alias for <code>nonzero</code>), <code>torch.masked_select</code>,
+<code>torch.unique</code>, and boolean-mask indexing (<code>x[bool_mask]</code>) — all of
+them have a data-dependent output size.</p>
+
+<p>The repo already treats this as a known hazard.
+<code>python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py:1534</code> reads:</p>
+<pre><code><span class="com"># Each request's last row by scatter-max: nonzero() would read its size back
+# (a stream sync); requests with no rows write the trash row.</span></code></pre>
+<p>and <code>python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py:221</code>:</p>
+<pre><code><span class="com"># nonzero syncs; once per forward, shared by every layer.</span></code></pre>
+
+<h3>How a multimodal request reaches these call sites</h3>
+<p>The two surviving call sites from the issue sit on opposite sides of the host-device
+boundary, which is why they need separate reasoning:</p>
+<ul>
+<li><code>configs/janus_pro.py</code> is <strong>preprocessing</strong>. It runs inside the
+tokenizer process, on the output of <code>self.tokenizer.encode(...)</code> — a Python list
+of integers. No GPU is involved at all; there is no stream to synchronize.</li>
+<li><code>models/phi4mm_utils.py</code> is reached from a <strong>model forward</strong>
+(<code>phi4mm_audio.py</code>), but the function builds its tensors on the host and the
+caller copies only the finished mask to the device. The <code>nonzero</code> runs before the
+data ever reaches a stream.</li>
+</ul>
+
+<h2 id="root-cause">3. Root cause and motivation</h2>
+<p>The issue quotes three call sites and a caution box:</p>
+<blockquote>When input is on CUDA,
+<a href="https://docs.pytorch.org/docs/2.8/generated/torch.nonzero.html#torch.nonzero">torch.nonzero()</a>
+causes host-device synchronization.</blockquote>
+<p>That statement is correct, and the conditional in it ("when input is on CUDA") is the
+whole task. The issue then adds the constraint this branch takes literally:</p>
+<blockquote>We should explore whether we can update these to reduce the host-device sync.
+You could profile it before trying to update to see if it really happens, or analyze the
+call sites deeply and test changes. However, if it doesn't force a sync, then updating it
+will do nothing and using some more advanced pytorch operations might be even more
+overhead. So edit the code judiciously.</blockquote>
+
+<p>Two of the three quoted sites are not on CUDA, and the third no longer exists:</p>
+<ul>
+<li><code>configs/janus_pro.py:453</code> operates on
+<code>torch.LongTensor(self.tokenizer.encode(...))</code>, a host tensor.</li>
+<li><code>models/phi4mm_utils.py:75</code> operates on tensors built by
+<code>torch.Tensor(list)</code> and <code>torch.arange(0, x_len)</code> with no
+<code>device=</code> argument, so also host tensors.</li>
+<li><code>models/gemma3_mm.py:212</code> — the <code>(positions == 0).cpu().nonzero()</code>
+line the issue quotes — is gone. <code>prepare_attn_masks</code> was rewritten by
+<a href="https://github.com/sgl-project/sglang/pull/10707">#10707</a> (merged 2026-02-09) to
+implement bidirectional image attention for the Triton backend, and the rewritten function
+contains no <code>nonzero</code>. It is now called from <code>gemma3_mm.py:397</code>.</li>
+</ul>
+
+<p>Two independent reviewers reached the same conclusion on the issue thread.
+<code>zzhbrr</code> single-stepped a live inference run and reported that "the tensors on
+which the <code>torch.nonzero()</code> is executed are all on the CPU".
+<code>yinli-systems</code> re-checked against <code>main</code> and reported that the issue
+"looks mostly stale now". A speculative follow-up PR,
+<a href="https://github.com/sgl-project/sglang/pull/19635">#19635</a>, proposed mechanical
+<code>as_tuple=True</code> substitutions at several sites; it was closed unmerged, and the
+thread records that "the maintainer feedback there also says the touched nonzero calls are
+not currently causing H2D synchronization".</p>
+
+<p>So the motivation for this branch is not a rewrite. It is to (a) produce the deep
+call-site analysis the issue actually asks for, covering the sites that appeared after the
+issue was filed as well as the three it names, and (b) leave the conclusion next to the code
+so the next reader does not re-derive it for a fourth time.</p>
+
+<h3>The four tests</h3>
+<p>Each site was classified against four tests. A site has to pass <strong>all four</strong>
+to be worth rewriting.</p>
+<table>
+<tr><th>Test</th><th>Question</th><th>If it fails</th></tr>
+<tr><td><b>(a) Device</b></td><td>Is the input tensor on CUDA at that point, or already on the host?</td><td>A host <code>nonzero</code> reads host memory. There is no stream to stall.</td></tr>
+<tr><td><b>(b) Consumer</b></td><td>Does the result immediately feed something that already syncs — <code>.tolist()</code>, <code>.item()</code>, <code>len()</code>, a Python <code>if</code>, an f-string, <code>.cpu()</code>?</td><td>The sync is caused by the consumer, not by <code>nonzero</code>. Removing <code>nonzero</code> saves nothing.</td></tr>
+<tr><td><b>(c) Temperature</b></td><td>Is the site on a per-request or per-forward path, rather than startup, weight loading, EPLB rebalance, a validator, or an error path?</td><td>A cold path is not worth the regression risk.</td></tr>
+<tr><td><b>(d) Rewrite</b></td><td>Is there a sync-free rewrite of equal or lower cost that preserves semantics for empty and all-true inputs?</td><td>Any rewrite that is more expensive, more obscure, or changes edge-case behaviour is a net loss.</td></tr>
+</table>
+
+<h3 id="survey">Call-site survey and verdicts</h3>
+<p>83 sites under <code>python/sglang/srt/</code>, from
+<code>grep -rnE "\.nonzero\(|torch\.nonzero\(|torch\.argwhere\(|np\.nonzero\(|np\.flatnonzero\("</code>
+with <code>count_nonzero</code> excluded. Adjacent lines inside one expression or one
+statement pair are shown as one row.</p>
+
+<h4>The three sites named in the issue</h4>
+<table>
+<tr><th>Site</th><th>Fails</th><th>Verdict</th><th>Reason</th></tr>
+<tr><td><code>configs/janus_pro.py:453</code> (now <code>:455</code>)</td><td>(a)</td><td class="verdict">Leave; comment added</td><td><code>input_ids</code> is <code>torch.LongTensor(self.tokenizer.encode(...))</code>, a host tensor; <code>add_image_token</code> then slices <code>input_ids</code> on the host with these indices.</td></tr>
+<tr><td><code>models/phi4mm_utils.py:75</code> (now <code>:78</code>)</td><td>(a)</td><td class="verdict">Leave; comment added</td><td><code>chunk_start_idx</code>, <code>start_pad</code>, <code>end_pad</code> and <code>seq_range</code> are all built with no <code>device=</code>; <code>phi4mm_audio.py:505</code> moves only the finished mask to the device afterwards.</td></tr>
+<tr><td><code>models/gemma3_mm.py:212</code></td><td>—</td><td class="verdict">Already resolved upstream</td><td>Removed by #10707; <code>prepare_attn_masks</code> no longer contains <code>nonzero</code>.</td></tr>
+</table>
+
+<h4>Fails (a): the input is already on the host</h4>
+<table>
+<tr><th>Site</th><th>Verdict</th><th>Reason</th></tr>
+<tr><td><code>eplb/expert_location.py:470</code></td><td class="verdict">Leave</td><td>Reads <code>cpu_map</code>, and the result is <code>.tolist()</code>-ed.</td></tr>
+<tr><td><code>eplb/lplb_solver.py:142,144,146</code></td><td class="verdict">Leave</td><td>LPLB solver <code>__init__</code>; also fails (c) — rebalance setup — and the results feed <code>len(...)</code>.</td></tr>
+<tr><td><code>layers/attention/minicpm/sparse_utils.py:669,670</code></td><td class="verdict">Leave</td><td><code>sparse_mask_cpu</code> is derived from a tensor built with <code>device="cpu"</code>; both results are <code>.tolist()</code>-ed.</td></tr>
+<tr><td><code>speculative/eagle_utils.py:213</code></td><td class="verdict">Leave</td><td><code>keep = torch.ones(batch.extend_num_tokens, dtype=torch.bool)</code> has no <code>device=</code>; the result is deliberately <code>.pin_memory()</code>-ed and copied with <code>.to(device, non_blocking=True)</code>. Rewriting it would <em>introduce</em> a device round trip.</td></tr>
+<tr><td><code>mem_cache/unified_cache/unified_cache_linker.py:748,1225</code></td><td class="verdict">Leave</td><td>Both masks are <code>torch.zeros(..., dtype=torch.int)</code> on the host, used as all-reduce buffers.</td></tr>
+<tr><td><code>mem_cache/pool_host/page_interleave.py:98,115</code></td><td class="verdict">Leave</td><td>Host slot tensors; the docstring at <code>:98</code> already states "no device-to-host sync".</td></tr>
+<tr><td><code>mem_cache/kv/memory/snapshot.py:134</code></td><td class="verdict">Leave</td><td>Input is explicitly <code>valid.cpu()</code>.</td></tr>
+<tr><td><code>multimodal/processors/minicpmv4_7.py:76,77</code></td><td class="verdict">Leave</td><td><code>build_image_bounds</code> is called at <code>:333</code> with <code>ids = torch.tensor(list(input_ids), dtype=torch.long)</code>; <code>torch.isin</code> against a host <code>torch.tensor(start_ids)</code> would fail on a device tensor anyway.</td></tr>
+<tr><td><code>multimodal/processors/moss_vl.py:214</code></td><td class="verdict">Leave</td><td><code>input_ids = torch.as_tensor(processor_output["input_ids"], dtype=torch.long)</code> at <code>:565</code>, in the processor; also fails (b) via <code>len(image_token_indices)</code>.</td></tr>
+<tr><td><code>multimodal/processors/lfm3_omni.py:86,93</code></td><td class="verdict">Leave</td><td>Operates on the Hugging Face processor's host output; the preceding line already does <code>data_dict["feature_attention_mask"].sum(-1).tolist()</code>.</td></tr>
+<tr><td><code>multimodal/processors/base_processor.py:1267,1268,1275,1276</code></td><td class="verdict">Leave</td><td>Processor-side <code>input_ids</code>; all four results are <code>.tolist()</code>-ed into Python tuples.</td></tr>
+<tr><td><code>multimodal/token_space_mm_process/process_strategy.py:38,202</code></td><td class="verdict">Leave</td><td><code>ids = torch.as_tensor(input_ids, dtype=torch.long)</code> from a Python list; <code>_to_contiguous_spans</code> ends in <code>.tolist()</code>.</td></tr>
+<tr><td><code>hardware_backend/npu/attention/ascend_dsv4_backend.py:943</code></td><td class="verdict">Leave</td><td><code>seq_numbers = torch.arange(..., dtype=torch.int64)</code> with no <code>device=</code>; <code>int(final_len)</code> above already syncs.</td></tr>
+<tr><td><code>hardware_backend/npu/sparsity_driven_kv_offload/prefill_kv_plan.py:21</code></td><td class="verdict">Leave</td><td>Operands are <code>seq_lens_cpu</code> and <code>req_ids_cpu</code>.</td></tr>
+<tr><td><code>disaggregation/common/utils.py:191</code>, <code>disaggregation/mori/conn.py:140</code>, <code>managers/mm_utils.py:191,192</code>, <code>managers/schedule_policies/lpm_opportunity.py:106</code>, <code>layers/moe/paged_experts/disk_tier.py:742</code>, <code>mem_cache/pool_host/minimax_m3_nvfp4.py:45</code>, <code>rocm_muse_spark/expert_placement.py:336</code>, <code>sampling/logit_bias.py:115</code></td><td class="verdict">Leave</td><td>NumPy (<code>np.flatnonzero</code>). NumPy arrays are host memory by construction and cannot synchronize a CUDA stream.</td></tr>
+</table>
+
+<h4>Fails (b): the consumer already synchronizes</h4>
+<table>
+<tr><th>Site</th><th>Verdict</th><th>Reason</th></tr>
+<tr><td><code>models/minicpmo.py:93</code></td><td class="verdict">Leave</td><td>The caller at <code>minicpmo.py:638</code> guards the whole block with <code>if spk_emb_mask.any():</code> — a Python <code>if</code> on a device tensor, which syncs immediately before <code>apply_spk_emb</code> is entered.</td></tr>
+<tr><td><code>mem_cache/kv_weight_version_tracker.py:140</code></td><td class="verdict">Leave</td><td><code>_slot_version_ids</code> is on the allocator device, but <code>if (version_ids == _UNWRITTEN_VERSION_ID).any():</code> four lines above already syncs, and the result feeds <code>.tolist()</code>.</td></tr>
+<tr><td><code>layers/attention/deepseek_v4_backend.py:2185</code></td><td class="verdict">Leave</td><td><code>torch.bincount(owner_rank, minlength=cp_size).tolist()</code> 13 lines above already syncs, and <code>counts[cp_rank]</code> is read on the host.</td></tr>
+<tr><td><code>layers/attention/dsv4/v41_indexer/scoring.py:441</code></td><td class="verdict">Leave</td><td>The enclosing loop is <code>for r in torch.unique_consecutive(req).tolist():</code>, and the body does <code>int(lens.max().item())</code>.</td></tr>
+<tr><td><code>layers/moe/paged_experts/disk_tier.py:873</code></td><td class="verdict">Leave</td><td>Guarded by <code>if not bool(missing.any()):</code>, whose own comment says "synchronizes with the replay"; result is <code>.tolist()</code>-ed. Also fails (c).</td></tr>
+<tr><td><code>eplb/expert_location.py:781</code></td><td class="verdict">Leave</td><td>Error-reporting path behind <code>if unresolved.numel() &gt; 0:</code> with three <code>.tolist()</code> calls. Also fails (c).</td></tr>
+<tr><td><code>layers/quantization/compressed_tensors/schemes/compressed_tensors_w4a16_nvfp4_moe.py:195</code></td><td class="verdict">Leave</td><td>Inside <code>if mismatched.any():</code> on the way to <code>raise ValueError</code>. Also fails (c) — weight load.</td></tr>
+<tr><td><code>model_loader/loader.py:1622</code></td><td class="verdict">Leave</td><td><code>.tolist()</code> during weight loading. Also fails (c).</td></tr>
+<tr><td><code>layers/attention/linear/verify_scratch_audit.py:178,184</code></td><td class="verdict">Leave</td><td>Audit helper; both are inside f-strings behind <code>if bool(...any()):</code>. Also fails (c).</td></tr>
+<tr><td><code>layers/attention/mamba/replay_state_indices_validator.py:50,69</code></td><td class="verdict">Leave</td><td>Validator building an error message. Also fails (c).</td></tr>
+<tr><td><code>multimodal/mrope_rope_index.py:103,257</code> (<code>argwhere</code>)</td><td class="verdict">Leave</td><td><code>input_tokens = input_ids.tolist()</code> follows within a few lines, and the function then walks the prompt with Python <code>list.index</code>.</td></tr>
+<tr><td><code>layers/rotary_embedding/bailing_mrope.py:271,281</code> (<code>argwhere</code>)</td><td class="verdict">Leave</td><td>Each is followed on the next line by <code>int((input_ids[starts + 1] == ...).sum())</code>.</td></tr>
+<tr><td><code>dllm/algorithm/joint_threshold_indel.py:187,240,269</code></td><td class="verdict">Leave</td><td>The diffusion-LLM decode loop already reads <code>.any().item()</code> per step; each site is behind a <code>.numel()</code> guard.</td></tr>
+<tr><td><code>dllm/algorithm/nemotron_fast_diffuser.py:112</code></td><td class="verdict">Leave</td><td>The result is immediately <code>.flatten().tolist()</code>-ed to drive a Python <code>for</code>.</td></tr>
+<tr><td><code>mem_cache/sparsity/algorithms/quest_algorithm.py:109</code></td><td class="verdict">Leave</td><td>The same function opens with <code>max_pages = int((end_page - start_page).max().item())</code>. See also (d) below.</td></tr>
+<tr><td><code>layers/ple_host_table.py:469</code></td><td class="verdict">Leave</td><td>The input comes from <code>.unique(sorted=True)</code> — itself data-dependent — and the result drives a <code>.tolist()</code> loop of <code>posix_fadvise</code> calls.</td></tr>
+<tr><td><code>multimodal/transport/cuda_vmm.py:746</code> &dagger;</td><td class="verdict">Leave</td><td><code>count_nonzero(...).cpu().tolist()</code>.</td></tr>
+<tr><td><code>layers/attention/linear/gdn_backend.py:1287</code> &dagger;</td><td class="verdict">Leave</td><td><code>int(torch.count_nonzero(diff).item())</code> in a diagnostic. Also fails (c).</td></tr>
+<tr><td><code>mem_cache/kv/memory/snapshot.py:103</code></td><td class="verdict">Leave</td><td><code>copy_to_cpu</code> is bracketed by explicit <code>current_platform.synchronize()</code> calls and the result is <code>.cpu()</code>-ed; the function is synchronous by design.</td></tr>
+</table>
+<p class="small">&dagger; <code>count_nonzero</code> returns a scalar, so its output shape is
+static and it does not synchronize by itself. These two rows are outside the 83 and are
+listed only because they turn up in the same grep and their consumers
+(<code>.cpu().tolist()</code>, <code>.item()</code>) do synchronize.</p>
+
+<h4>Fails (c): cold path</h4>
+<p>Every site in this group also fails (b); it is listed above with its primary reason and
+an "also fails (c)" note. Cold paths encountered: EPLB rebalance
+(<code>eplb/expert_location.py</code>, <code>eplb/lplb_solver.py</code>), weight loading
+(<code>model_loader/loader.py</code>,
+<code>layers/quantization/.../compressed_tensors_w4a16_nvfp4_moe.py</code>), audit and
+validator helpers (<code>verify_scratch_audit.py</code>,
+<code>replay_state_indices_validator.py</code>), and disk-tier fault handling
+(<code>disk_tier.py</code>).</p>
+
+<h4>Fails (d): device tensor, warm path, but no cheaper sync-free rewrite</h4>
+<p>This is the interesting group. In every case the sync exists because <strong>the host
+needs the count to size what comes next</strong> — an allocation, a kernel grid, or
+a gather width. That is not an accident of <code>nonzero</code>; it is the shape of the
+algorithm.</p>
+<table>
+<tr><th>Site</th><th>Verdict</th><th>Reason</th></tr>
+<tr><td><code>layers/multi_gate.py:125,130,132</code></td><td class="verdict">Leave</td><td><code>create_multi_gate_mm_indices</code> uses <code>indices.shape[0]</code> to compute <code>block_counts</code>, <code>total_blocks</code> and the size of <code>token_indices</code> / <code>modality_ids</code>, so the host genuinely needs the three per-modality counts. A static worst-case bound would be <code>3 * ceil(num_tokens / BLOCK_M)</code> blocks instead of <code>ceil(n_text/BLOCK_M) + ceil(n_image/BLOCK_M) + ceil(n_audio/BLOCK_M)</code>, which costs more kernel work than the sync saves. Folding the three calls into one <code>argsort</code> plus one <code>bincount().tolist()</code> was considered: it trades <code>O(n)</code> for <code>O(n log n)</code> to remove two syncs that cost a kernel launch each, because the stream is already drained after the first. Rejected.</td></tr>
+<tr><td><code>layers/attention/hybrid_linear_attn_backend.py:221</code>, <code>layers/attention/mamba/mamba2_metadata.py:343</code>, <code>layers/attention/linear/gdn_backend.py:1030</code>, <code>layers/attention/linear/kda_backend.py:1003</code></td><td class="verdict">Leave</td><td>All four resolve <code>forward_batch.mamba_track_mask</code> to row indices and cache the result on the forward metadata, so the cost is one sync per forward shared by every layer. The comment at <code>hybrid_linear_attn_backend.py:221</code> already records that trade. A static form would need a reserved sink row in the conv-state pool to absorb padding indices.</td></tr>
+<tr><td><code>layers/attention/hybrid_linear_attn_backend.py:748,772</code></td><td class="verdict">Leave</td><td>The same block does <code>dst_masked[not_aligned]</code> — boolean-mask indexing, which has the identical data-dependent output size and syncs on its own. Removing the <code>nonzero</code> would not remove the sync.</td></tr>
+<tr><td><code>layers/attention/hybrid_linear_attn_backend.py:2380</code></td><td class="verdict">Leave</td><td><code>dst[:, dst_indices[valid_indices]] = src[...]</code>. A sync-free form needs a reserved sink column in <code>dst</code> so invalid entries have somewhere harmless to land; that changes the pool allocation.</td></tr>
+<tr><td><code>layers/attention/linear/lightning_backend.py:370</code></td><td class="verdict">Leave</td><td>The result's width is cross-checked against <code>h_dst.numel()</code>, which is itself data-dependent metadata from an earlier step.</td></tr>
+<tr><td><code>model_executor/model_runner_components/ngram_embedding_manager.py:304</code></td><td class="verdict">Leave</td><td><code>torch.ones(indices.numel(), ...)</code> and the <code>req_lens</code> argument need the count. Padding to <code>batch_size</code> would write the token table at index <code>-1</code> for skipped rows.</td></tr>
+<tr><td><code>mem_cache/page_interleave_pool.py:629</code></td><td class="verdict">Leave</td><td>Already memoized per <code>(loc.data_ptr(), loc.numel(), epoch)</code>, so it runs once per batch rather than once per layer, exactly as its docstring says.</td></tr>
+<tr><td><code>mem_cache/page_interleave_pool.py:953</code></td><td class="verdict">Leave</td><td>Cannot be memoized — the comment explains that indexer callers reuse and mutate their location tensors — and <code>owned_idx.numel()</code> decides whether a write target is appended at all.</td></tr>
+<tr><td><code>sampling/watermarking/gumbel/algorithm.py:177</code>, <code>sampling/watermarking/gumbel/state.py:257</code></td><td class="verdict">Leave</td><td>The gather width is the eligible-row count. A static form would run <code>select_watermark_tokens_torch</code> on every row of the batch, including ineligible ones.</td></tr>
+<tr><td><code>mem_cache/sparsity/algorithms/quest_algorithm.py:109</code></td><td class="verdict">Leave</td><td>Also fails (b). A sync-free scatter needs a reserved sink page in <code>page_k_min</code> / <code>page_k_max</code> / <code>page_valid</code>, since masked-out <code>(request, page)</code> pairs must not write a real page. That is an allocation change on an experimental sparsity path.</td></tr>
+<tr><td><code>mem_cache/memory_pool.py:2464</code></td><td class="verdict">Leave</td><td>Inside <code>if not (_is_cuda or _is_hip):</code>. The branch never executes on CUDA, so test (a) is unreachable there.</td></tr>
+<tr><td><code>layers/muse_spark/muse_spark_bf16_moe.py:560</code>, <code>rocm_muse_spark/model.py:1002</code></td><td class="verdict">Leave</td><td>The eager per-expert fallback loop, skipped when <code>torch.cuda.is_current_stream_capturing()</code> is true; the graph-captured path is a different function.</td></tr>
+<tr><td><code>layers/muse_spark/muse_spark_int4_moe.py:112</code></td><td class="verdict">Leave</td><td>The CPU-expert forward; also fails (a).</td></tr>
+<tr><td><code>layers/moe/paged_experts/runners.py:254</code></td><td class="verdict">Leave</td><td>Already the deliberate fallback arm: <code>routed.nonzero() if num_entries is None else routed.nonzero_static(size=num_entries)</code>. The docstring says the compaction is "found without a sync when the host knows how many there are". This is the pattern a qualifying site would be rewritten <em>into</em>, and it is already in place.</td></tr>
+<tr><td><code>hardware_backend/npu/attention/ascend_gdn_backend.py:46</code>, <code>ascend_kda_backend.py:83</code>, <code>ascend_dsv4_backend.py:978</code></td><td class="verdict">Leave</td><td>Ascend NPU backends. The issue is specifically about CUDA sync semantics; these mirror their CUDA counterparts and are out of scope for this branch.</td></tr>
+</table>
+
+<h3>Outcome</h3>
+<p>Zero of the 83 sites pass all four tests. The code change is therefore limited to the two
+comments described below.</p>
+
+<h2 id="before">4. Code walkthrough — before</h2>
+
+<h3><code>python/sglang/srt/configs/janus_pro.py:446</code> (on <code>main</code>)</h3>
+<pre><code>        sft_format = prompt
+        <span class="com"># tokenize</span>
+        input_ids = self.tokenizer.encode(sft_format)
+        input_ids = torch.LongTensor(input_ids)
+
+        <span class="com"># add image tokens to the input_ids</span>
+        image_token_mask: torch.Tensor = (input_ids == self.image_id).to(torch.bool)
+        image_indices = image_token_mask.nonzero()          <span class="com"># &lt;-- line 453, quoted by the issue</span>
+        input_ids, num_image_tokens = self.add_image_token(
+            image_indices=image_indices,
+            input_ids=input_ids,
+        )</code></pre>
+<p>The thing to notice is line 449: <code>torch.LongTensor(input_ids)</code> builds a host
+tensor from a Python list of token ids. <code>torch.LongTensor</code> has no device argument
+and always allocates on the host. So <code>image_token_mask</code> is a host tensor and
+<code>image_indices</code> is a host <code>[N, 1]</code> int64 tensor. The code reads host
+memory with a host loop; no CUDA stream is involved. The nothing-to-fix property is real but
+invisible, which is why the issue named this line and why three separate people have since
+re-derived the same answer on the thread.</p>
+
+<p>What <code>add_image_token</code> then does with those indices
+(<code>janus_pro.py:400-422</code>) confirms the intent:</p>
+<pre><code>        start = 0
+        <span class="kw">for</span> index <span class="kw">in</span> image_indices:
+            <span class="kw">if</span> self.add_special_token:
+                end = index + 1
+            <span class="kw">else</span>:
+                end = index
+
+            <span class="com"># original text tokens</span>
+            input_slices.append(input_ids[start:end])</code></pre>
+<p>A Python <code>for</code> over the index rows, slicing a host tensor. Even a sync-free
+<code>nonzero</code> replacement would be immediately undone by this loop.</p>
+
+<h3><code>python/sglang/srt/models/phi4mm_utils.py:64</code> (on <code>main</code>)</h3>
+<pre><code>    chunk_start_idx = torch.Tensor(
+        chunk_start_idx
+    ).long()  <span class="com"># first idx of each chunk, such as [0,18,36,48].</span>
+    start_pad = torch.nn.functional.pad(
+        chunk_start_idx, (1, 0)
+    )  <span class="com"># append 0 to the beginning, so it becomes [0, 0, 18, 36, 48]</span>
+    end_pad = torch.nn.functional.pad(
+        chunk_start_idx, (0, 1), value=x_len
+    )  <span class="com"># append x_len to the end, so it becomes [0,18,36,48, x_len]</span>
+    seq_range = torch.arange(0, x_len).unsqueeze(-1)  <span class="com"># seq_range size: [x_len, 1]</span>
+    idx = ((seq_range &lt; end_pad) &amp; (seq_range &gt;= start_pad)).nonzero()[   <span class="com"># &lt;-- line 75</span>
+        :, 1
+    ]  <span class="com"># idx size: [x_len]</span></code></pre>
+
+<p>Three things make this site safe, and none of them is stated in the code:</p>
+<ol>
+<li><code>torch.Tensor(list)</code> and <code>torch.arange(0, x_len)</code> take no
+<code>device=</code> argument, so every tensor in the function is on the host.
+<code>x_len</code> is a Python <code>int</code> (<code>phi4mm_audio.py:528</code> computes it
+as <code>int(self.compute_lens_change(...))</code>), not a device scalar.</li>
+<li>The sole caller, <code>phi4mm_audio.py:505</code> inside <code>_streaming_mask</code>,
+passes <code>chunk_start_idx = np.arange(0, seq_len, chunk_size_train_eff)</code> — a NumPy
+array — and the device copy happens afterwards, at <code>phi4mm_audio.py:543</code>:
+<code>enc_streaming_mask = enc_streaming_mask.to(xs_pad.device)</code>. So the
+<code>nonzero</code> is on the host side of the host-to-device boundary.</li>
+<li><code>[:, 1]</code> takes the column index of each true element, which is only
+meaningful because <code>(start_pad[j], end_pad[j])</code> partition <code>[0, x_len)</code>
+and therefore exactly one column per row is true. Without that invariant the result would
+not have length <code>x_len</code> and every downstream shape would be wrong.</li>
+</ol>
+<p>Point 3 is the part most at risk. <code>.nonzero()[:, 1]</code> looks like a candidate
+for a mechanical swap to <code>argmax(dim=1)</code> or
+<code>.nonzero(as_tuple=True)[1]</code>. Both happen to be exactly equivalent here (verified
+below), but only because of an invariant that nothing in the file records.</p>
+
+<h2 id="after">5. Code walkthrough — after</h2>
+
+<h3><code>python/sglang/srt/configs/janus_pro.py:451</code> (on this branch)</h3>
+<pre><code>        <span class="com"># add image tokens to the input_ids</span>
+        image_token_mask: torch.Tensor = (input_ids == self.image_id).to(torch.bool)
+        <span class="com"># input_ids is host-resident, built from the tokenizer's list above,
+        # so this nonzero() reads host memory and syncs no device stream.</span>
+        image_indices = image_token_mask.nonzero()</code></pre>
+<p>Two lines, two facts: where the host-residency comes from (the tokenizer list above), and
+what follows from it (no stream sync). The first clause is the load-bearing one — the site
+is safe today because of how <code>input_ids</code> was constructed three lines earlier, and
+a future change that moves Janus-Pro preprocessing onto the GPU would silently turn this
+into a real sync on a per-request path.</p>
+
+<h3><code>python/sglang/srt/models/phi4mm_utils.py:74</code> (on this branch)</h3>
+<pre><code>    seq_range = torch.arange(0, x_len).unsqueeze(-1)  <span class="com"># seq_range size: [x_len, 1]</span>
+    <span class="com"># Every tensor here is host-resident, and the caller moves only the finished
+    # mask to the device, so this nonzero() reads host memory and syncs no stream.
+    # Chunk ranges partition [0, x_len), so [:, 1] is each row's one chunk index.</span>
+    idx = ((seq_range &lt; end_pad) &amp; (seq_range &gt;= start_pad)).nonzero()[
+        :, 1
+    ]  <span class="com"># idx size: [x_len]</span></code></pre>
+<p><code>adaptive_enc_mask</code> is reached from a model forward, so a reader scanning for
+syncs will stop here; the first sentence tells them the device copy happens in the caller.
+The second names the invariant that makes <code>[:, 1]</code> legal, so the next person who
+wants to "optimize" this line knows what they have to preserve.</p>
+
+<div class="note">
+<p>This is the one comment in the diff that runs to three lines.
+<code>.claude/rules/comment-style.md</code> caps comments at one or two lines, with an
+exception for "a genuinely intricate invariant". Two independent, non-recoverable facts
+constrain this single statement — a cross-file fact about where the host-to-device copy
+happens, and a precondition on <code>chunk_start_idx</code> that nothing in the signature
+carries — so the exception applies. Everything else in that rule is satisfied: ASCII only,
+both line breaks fall at clause boundaries, and the comment is attached to the line it
+constrains rather than hoisted into a function preamble.</p>
+</div>
+
+<p>Both comments follow an existing in-repo convention rather than inventing one. Compare
+<code>python/sglang/srt/layers/dcp/planner.py:122</code>
+(<code># Prefix lengths are dcp_size-aligned (widened allocator page), so no nonzero().</code>),
+<code>python/sglang/srt/layers/attention/mamba/mamba2_metadata.py:93</code>
+(<code># copy into the track slots does not nonzero()-sync the stream.</code>), and the
+<code>owned_rows</code> docstring at
+<code>python/sglang/srt/mem_cache/pool_host/page_interleave.py:98</code>
+("...the device side is a plain gather: no device-to-host sync.").</p>
+
+<h3>What was deliberately not changed</h3>
+<ul>
+<li>No <code>nonzero()</code> call was replaced by <code>nonzero(as_tuple=True)</code>. On a
+host tensor the tuple form saves one small allocation and changes nothing about
+synchronization; PR #19635 proposed exactly that across several files and was closed
+unmerged.</li>
+<li><code>phi4mm_utils.py</code> was not switched to <code>argmax(dim=1)</code>. It is
+exactly equivalent under the partition invariant and avoids the <code>[x_len, 2]</code>
+intermediate, but the input is on the host, so it removes no sync — which is the edit the
+issue explicitly warns against — and it would silently return the <em>first</em> true column
+if the invariant were ever broken, whereas <code>.nonzero()[:, 1]</code> returns a
+wrong-length tensor and fails loudly.</li>
+<li><code>models/gemma3_mm.py</code> was not touched. The line the issue quotes no longer
+exists.</li>
+</ul>
+
+<h2 id="flowcharts">6. Flowcharts</h2>
+
+<figure>
+<svg viewBox="0 0 900 600" role="img" aria-labelledby="d1t d1d" xmlns="http://www.w3.org/2000/svg">
+  <title id="d1t">Host and device timeline of a nonzero-forced synchronization</title>
+  <desc id="d1d">Two lanes. The host lane enqueues kernels A, B and a compare kernel without
+  waiting, then calls nonzero and blocks because the output shape depends on device values.
+  The device lane runs A, B, the compare, then counts the true elements and copies one
+  integer back, which is what finally unblocks the host.</desc>
+  <defs>
+    <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"/>
+    </marker>
+  </defs>
+  <rect x="10" y="10" width="420" height="580" rx="8" class="b-lane"/>
+  <rect x="470" y="10" width="420" height="580" rx="8" class="b-lane"/>
+  <text x="220" y="34" text-anchor="middle" class="svgtext-b">Host thread (Python)</text>
+  <text x="680" y="34" text-anchor="middle" class="svgtext-b">CUDA stream (device)</text>
+
+  <g color="currentColor">
+  <rect x="40" y="48" width="360" height="40" rx="5" class="b-host"/>
+  <text x="220" y="64" text-anchor="middle" class="svgtext">enqueue kernel A</text>
+  <text x="220" y="79" text-anchor="middle" class="svgtext-s">out shape known from in shapes</text>
+
+  <rect x="40" y="104" width="360" height="40" rx="5" class="b-host"/>
+  <text x="220" y="120" text-anchor="middle" class="svgtext">enqueue kernel B</text>
+  <text x="220" y="135" text-anchor="middle" class="svgtext-s">out shape known from in shapes</text>
+
+  <rect x="40" y="160" width="360" height="40" rx="5" class="b-host"/>
+  <text x="220" y="176" text-anchor="middle" class="svgtext">mask = x == token_id</text>
+  <text x="220" y="191" text-anchor="middle" class="svgtext-s">enqueue compare kernel, return at once</text>
+
+  <rect x="40" y="216" width="360" height="52" rx="5" class="b-host"/>
+  <text x="220" y="234" text-anchor="middle" class="svgtext">nonzero(mask)</text>
+  <text x="220" y="249" text-anchor="middle" class="svgtext-s">output shape = [K, ndim]</text>
+  <text x="220" y="262" text-anchor="middle" class="svgtext-s">K depends on the VALUES, not the shapes</text>
+
+  <rect x="40" y="284" width="360" height="40" rx="5" class="b-stall"/>
+  <text x="220" y="300" text-anchor="middle" class="svgtext">host must know K to allocate</text>
+  <text x="220" y="315" text-anchor="middle" class="svgtext-s">and to answer .shape</text>
+
+  <rect x="40" y="340" width="360" height="56" rx="5" class="b-stall"/>
+  <text x="220" y="362" text-anchor="middle" class="svgtext-b">BLOCKED</text>
+  <text x="220" y="379" text-anchor="middle" class="svgtext-s">enqueues nothing until the count arrives</text>
+
+  <rect x="40" y="412" width="360" height="40" rx="5" class="b-host"/>
+  <text x="220" y="428" text-anchor="middle" class="svgtext">allocate [K, ndim]</text>
+  <text x="220" y="443" text-anchor="middle" class="svgtext-s">enqueue the gather kernel</text>
+
+  <rect x="40" y="468" width="360" height="34" rx="5" class="b-host"/>
+  <text x="220" y="489" text-anchor="middle" class="svgtext">enqueue kernel C, D, ...</text>
+
+  <rect x="500" y="48" width="360" height="34" rx="5" class="b-dev"/>
+  <text x="680" y="69" text-anchor="middle" class="svgtext">run kernel A</text>
+  <rect x="500" y="104" width="360" height="34" rx="5" class="b-dev"/>
+  <text x="680" y="125" text-anchor="middle" class="svgtext">run kernel B</text>
+  <rect x="500" y="160" width="360" height="34" rx="5" class="b-dev"/>
+  <text x="680" y="181" text-anchor="middle" class="svgtext">run compare kernel</text>
+  <rect x="500" y="216" width="360" height="34" rx="5" class="b-dev"/>
+  <text x="680" y="237" text-anchor="middle" class="svgtext">count the true elements</text>
+  <rect x="500" y="272" width="360" height="48" rx="5" class="b-dev"/>
+  <text x="680" y="292" text-anchor="middle" class="svgtext">copy one int, device to host</text>
+  <text x="680" y="308" text-anchor="middle" class="svgtext-s">ordered after A, B and the compare</text>
+
+  <line x1="220" y1="88" x2="220" y2="104" class="edge" marker-end="url(#a1)"/>
+  <line x1="220" y1="144" x2="220" y2="160" class="edge" marker-end="url(#a1)"/>
+  <line x1="220" y1="200" x2="220" y2="216" class="edge" marker-end="url(#a1)"/>
+  <line x1="220" y1="268" x2="220" y2="284" class="edge" marker-end="url(#a1)"/>
+  <line x1="220" y1="324" x2="220" y2="340" class="edge" marker-end="url(#a1)"/>
+  <line x1="220" y1="396" x2="220" y2="412" class="edge" marker-end="url(#a1)"/>
+  <line x1="220" y1="452" x2="220" y2="468" class="edge" marker-end="url(#a1)"/>
+
+  <line x1="680" y1="82" x2="680" y2="104" class="edge" marker-end="url(#a1)"/>
+  <line x1="680" y1="138" x2="680" y2="160" class="edge" marker-end="url(#a1)"/>
+  <line x1="680" y1="194" x2="680" y2="216" class="edge" marker-end="url(#a1)"/>
+  <line x1="680" y1="250" x2="680" y2="272" class="edge" marker-end="url(#a1)"/>
+
+  <path d="M 400 180 L 500 177" class="edge-dim" marker-end="url(#a1)"/>
+  <text x="450" y="170" text-anchor="middle" class="svgtext-s">launch</text>
+  <path d="M 400 240 L 500 233" class="edge-dim" marker-end="url(#a1)"/>
+  <text x="450" y="226" text-anchor="middle" class="svgtext-s">launch count</text>
+  <path d="M 500 300 L 440 300 L 440 368 L 400 368" class="edge" marker-end="url(#a1)"/>
+  <text x="455" y="340" class="svgtext-s">unblocks</text>
+
+  <rect x="500" y="412" width="360" height="56" rx="5" class="b-dev"/>
+  <text x="680" y="434" text-anchor="middle" class="svgtext">idle if the host could not refill</text>
+  <text x="680" y="451" text-anchor="middle" class="svgtext-s">the queue while it was blocked</text>
+  <path d="M 400 432 L 500 436" class="edge-dim" marker-end="url(#a1)"/>
+  </g>
+</svg>
+<figcaption>Figure 1. Why a data-dependent output shape stalls the host.</figcaption>
+</figure>
+
+<p><strong>Reading it.</strong> The left lane is the Python thread, the right lane is the
+stream. Normally the two run independently: the host enqueues A, B and the compare kernel
+and keeps going, because it can compute every output shape from the input shapes.
+<code>nonzero</code> breaks that. To return a tensor at all, the host needs <code>K</code>,
+and <code>K</code> is only known after the compare kernel has actually run — which, because a
+stream is ordered, means after A and B have run too. The red boxes are where the host sits
+idle. The bill is not the <code>nonzero</code> kernel; it is every kernel queued ahead of it.
+This is the same reason <code>.item()</code>, <code>len()</code> on a data-dependent tensor,
+<code>masked_select</code> and <code>x[bool_mask]</code> all stall, and it is why test (b) in
+the survey matters: if the next line was going to call <code>.tolist()</code> anyway, the
+stall was already paid.</p>
+
+<figure>
+<svg viewBox="0 0 900 520" role="img" aria-labelledby="d2t d2d" xmlns="http://www.w3.org/2000/svg">
+  <title id="d2t">Assumed versus actual data flow at the two annotated call sites</title>
+  <desc id="d2d">Three columns. The left column is the issue's assumption: a CUDA input_ids,
+  a CUDA mask, nonzero, and a per-request host stall. The middle column is the actual
+  Janus-Pro path, entirely on the host from the tokenizer list onwards. The right column is
+  the actual Phi-4-multimodal path, host throughout, with the single host-to-device copy
+  happening in the caller after the mask is finished.</desc>
+  <defs>
+    <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"/>
+    </marker>
+  </defs>
+  <g color="currentColor">
+  <rect x="8" y="8" width="250" height="504" rx="8" class="b-lane"/>
+  <rect x="270" y="8" width="300" height="504" rx="8" class="b-lane"/>
+  <rect x="582" y="8" width="310" height="504" rx="8" class="b-lane"/>
+  <text x="133" y="30" text-anchor="middle" class="svgtext-b">What issue 9889 assumed</text>
+  <text x="420" y="30" text-anchor="middle" class="svgtext-b">Actual: janus_pro.py:455</text>
+  <text x="737" y="30" text-anchor="middle" class="svgtext-b">Actual: phi4mm_utils.py:78</text>
+
+  <rect x="26" y="48" width="214" height="34" rx="5" class="b-stall"/>
+  <text x="133" y="69" text-anchor="middle" class="svgtext">input_ids on CUDA</text>
+  <rect x="26" y="104" width="214" height="46" rx="5" class="b-stall"/>
+  <text x="133" y="122" text-anchor="middle" class="svgtext">mask = input_ids</text>
+  <text x="133" y="138" text-anchor="middle" class="svgtext">== image_id (CUDA)</text>
+  <rect x="26" y="172" width="214" height="34" rx="5" class="b-stall"/>
+  <text x="133" y="193" text-anchor="middle" class="svgtext">mask.nonzero()</text>
+  <rect x="26" y="228" width="214" height="46" rx="5" class="b-stall"/>
+  <text x="133" y="247" text-anchor="middle" class="svgtext-b">HOST STALLS</text>
+  <text x="133" y="264" text-anchor="middle" class="svgtext-s">once per request</text>
+  <line x1="133" y1="82" x2="133" y2="104" class="edge" marker-end="url(#a2)"/>
+  <line x1="133" y1="150" x2="133" y2="172" class="edge" marker-end="url(#a2)"/>
+  <line x1="133" y1="206" x2="133" y2="228" class="edge" marker-end="url(#a2)"/>
+
+  <rect x="288" y="48" width="264" height="46" rx="5" class="b-host"/>
+  <text x="420" y="67" text-anchor="middle" class="svgtext">tokenizer.encode(prompt)</text>
+  <text x="420" y="83" text-anchor="middle" class="svgtext-s">Python list[int]</text>
+  <rect x="288" y="116" width="264" height="46" rx="5" class="b-host"/>
+  <text x="420" y="135" text-anchor="middle" class="svgtext">torch.LongTensor(...)</text>
+  <text x="420" y="151" text-anchor="middle" class="svgtext-s">HOST tensor, no device arg</text>
+  <rect x="288" y="184" width="264" height="34" rx="5" class="b-host"/>
+  <text x="420" y="205" text-anchor="middle" class="svgtext">mask = ids == image_id (HOST)</text>
+  <rect x="288" y="240" width="264" height="46" rx="5" class="b-host"/>
+  <text x="420" y="259" text-anchor="middle" class="svgtext">mask.nonzero()</text>
+  <text x="420" y="275" text-anchor="middle" class="svgtext-s">reads host memory</text>
+  <rect x="288" y="308" width="264" height="46" rx="5" class="b-host"/>
+  <text x="420" y="327" text-anchor="middle" class="svgtext">add_image_token</text>
+  <text x="420" y="343" text-anchor="middle" class="svgtext-s">Python for, host slicing</text>
+  <rect x="288" y="376" width="264" height="34" rx="5" class="b-host"/>
+  <text x="420" y="397" text-anchor="middle" class="svgtext-s">no stream exists yet</text>
+  <line x1="420" y1="94" x2="420" y2="116" class="edge" marker-end="url(#a2)"/>
+  <line x1="420" y1="162" x2="420" y2="184" class="edge" marker-end="url(#a2)"/>
+  <line x1="420" y1="218" x2="420" y2="240" class="edge" marker-end="url(#a2)"/>
+  <line x1="420" y1="286" x2="420" y2="308" class="edge" marker-end="url(#a2)"/>
+  <line x1="420" y1="354" x2="420" y2="376" class="edge" marker-end="url(#a2)"/>
+
+  <rect x="600" y="48" width="274" height="46" rx="5" class="b-host"/>
+  <text x="737" y="67" text-anchor="middle" class="svgtext">_streaming_mask (model forward)</text>
+  <text x="737" y="83" text-anchor="middle" class="svgtext-s">chunk_start_idx = np.arange(...)</text>
+  <rect x="600" y="116" width="274" height="46" rx="5" class="b-host"/>
+  <text x="737" y="135" text-anchor="middle" class="svgtext">torch.Tensor(...).long()</text>
+  <text x="737" y="151" text-anchor="middle" class="svgtext-s">torch.arange(0, x_len): HOST</text>
+  <rect x="600" y="184" width="274" height="46" rx="5" class="b-host"/>
+  <text x="737" y="203" text-anchor="middle" class="svgtext-s">(seq_range &lt; end_pad) &amp;</text>
+  <text x="737" y="219" text-anchor="middle" class="svgtext-s">(seq_range &gt;= start_pad): HOST bool</text>
+  <rect x="600" y="252" width="274" height="46" rx="5" class="b-host"/>
+  <text x="737" y="271" text-anchor="middle" class="svgtext">.nonzero()[:, 1]</text>
+  <text x="737" y="287" text-anchor="middle" class="svgtext-s">reads host memory</text>
+  <rect x="600" y="320" width="274" height="34" rx="5" class="b-host"/>
+  <text x="737" y="341" text-anchor="middle" class="svgtext-s">mask_left &amp; mask_right: HOST [x_len, x_len]</text>
+  <rect x="600" y="376" width="274" height="46" rx="5" class="b-dev"/>
+  <text x="737" y="395" text-anchor="middle" class="svgtext">.to(xs_pad.device)</text>
+  <text x="737" y="411" text-anchor="middle" class="svgtext-s">one H2D copy, in the caller</text>
+  <line x1="737" y1="94" x2="737" y2="116" class="edge" marker-end="url(#a2)"/>
+  <line x1="737" y1="162" x2="737" y2="184" class="edge" marker-end="url(#a2)"/>
+  <line x1="737" y1="230" x2="737" y2="252" class="edge" marker-end="url(#a2)"/>
+  <line x1="737" y1="298" x2="737" y2="320" class="edge" marker-end="url(#a2)"/>
+  <line x1="737" y1="354" x2="737" y2="376" class="edge" marker-end="url(#a2)"/>
+
+  <path d="M 258 440 L 300 440 L 300 420" class="edge-dim" marker-end="url(#a2)"/>
+  <text x="133" y="444" text-anchor="middle" class="svgtext-s">test (a) fails</text>
+  <path d="M 560 460 L 590 460 L 590 430" class="edge-dim" marker-end="url(#a2)"/>
+  <text x="420" y="464" text-anchor="middle" class="svgtext-s">test (a) fails</text>
+  </g>
+</svg>
+<figcaption>Figure 2. Assumed vs. actual, for the two sites this branch annotates.</figcaption>
+</figure>
+
+<p><strong>Reading it.</strong> The left panel is the mental model the issue starts from: a
+CUDA <code>input_ids</code>, a CUDA mask, a per-request stall. The two right panels are what
+the code does. In Janus-Pro the tensor is created from a Python list by
+<code>torch.LongTensor</code>, and everything downstream is host slicing — there is no device
+tensor anywhere in <code>process_one</code>. In Phi-4-MM the function is reached from a model
+forward, so it <em>looks</em> like a device path, but every tensor inside
+<code>adaptive_enc_mask</code> is built without a <code>device=</code> argument and the single
+host-to-device copy happens in the caller, after the mask is finished (green box). The branch
+changes no arrow in either right-hand panel; it writes the "HOST" labels into the source so
+the left panel is not reconstructed a fourth time.</p>
+
+<figure>
+<svg viewBox="0 0 900 470" role="img" aria-labelledby="d3t d3d" xmlns="http://www.w3.org/2000/svg">
+  <title id="d3t">The four-test decision procedure applied to all 83 call sites</title>
+  <desc id="d3d">A decision tree. Test a asks whether the input is on CUDA; test b whether
+  the consumer already synchronizes; test c whether the path is hot; test d whether a
+  sync-free rewrite of equal or lower cost exists. Every one of the 83 sites exits on one of
+  the four leave branches and none reaches the rewrite outcome.</desc>
+  <defs>
+    <marker id="a3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"/>
+    </marker>
+  </defs>
+  <g color="currentColor">
+  <rect x="300" y="14" width="300" height="32" rx="5" class="b-host"/>
+  <text x="450" y="34" text-anchor="middle" class="svgtext">a nonzero / argwhere / flatnonzero site</text>
+
+  <rect x="320" y="76" width="260" height="34" rx="5" class="b-host"/>
+  <text x="450" y="97" text-anchor="middle" class="svgtext">(a) is the input on CUDA here?</text>
+  <rect x="640" y="76" width="245" height="48" rx="5" class="b-host"/>
+  <text x="762" y="95" text-anchor="middle" class="svgtext">leave: host tensor</text>
+  <text x="762" y="111" text-anchor="middle" class="svgtext-s">largest group; all 9 NumPy sites</text>
+
+  <rect x="320" y="156" width="260" height="48" rx="5" class="b-host"/>
+  <text x="450" y="175" text-anchor="middle" class="svgtext">(b) does the consumer sync?</text>
+  <text x="450" y="191" text-anchor="middle" class="svgtext-s">.tolist() .item() len() if .cpu() f-string</text>
+  <rect x="640" y="160" width="245" height="34" rx="5" class="b-host"/>
+  <text x="762" y="181" text-anchor="middle" class="svgtext">leave: consumer already syncs</text>
+
+  <rect x="320" y="244" width="260" height="34" rx="5" class="b-host"/>
+  <text x="450" y="265" text-anchor="middle" class="svgtext">(c) per-request or per-forward?</text>
+  <rect x="640" y="240" width="245" height="48" rx="5" class="b-host"/>
+  <text x="762" y="259" text-anchor="middle" class="svgtext">leave: cold path</text>
+  <text x="762" y="275" text-anchor="middle" class="svgtext-s">every such site also fails (b)</text>
+
+  <rect x="320" y="324" width="260" height="48" rx="5" class="b-host"/>
+  <text x="450" y="343" text-anchor="middle" class="svgtext">(d) sync-free rewrite, same cost,</text>
+  <text x="450" y="359" text-anchor="middle" class="svgtext">same empty / all-true semantics?</text>
+  <rect x="640" y="328" width="245" height="40" rx="5" class="b-host"/>
+  <text x="762" y="353" text-anchor="middle" class="svgtext">leave: no cheaper sync-free form</text>
+
+  <rect x="320" y="408" width="260" height="42" rx="5" class="b-dev"/>
+  <text x="450" y="426" text-anchor="middle" class="svgtext-b">REWRITE</text>
+  <text x="450" y="442" text-anchor="middle" class="svgtext-s">0 of 83 sites</text>
+
+  <line x1="450" y1="46" x2="450" y2="76" class="edge" marker-end="url(#a3)"/>
+  <line x1="580" y1="93" x2="640" y2="98" class="edge" marker-end="url(#a3)"/>
+  <text x="608" y="86" text-anchor="middle" class="svgtext-s">no</text>
+  <line x1="450" y1="110" x2="450" y2="156" class="edge" marker-end="url(#a3)"/>
+  <text x="462" y="136" class="svgtext-s">yes</text>
+  <line x1="580" y1="178" x2="640" y2="178" class="edge" marker-end="url(#a3)"/>
+  <text x="608" y="171" text-anchor="middle" class="svgtext-s">yes</text>
+  <line x1="450" y1="204" x2="450" y2="244" class="edge" marker-end="url(#a3)"/>
+  <text x="462" y="228" class="svgtext-s">no</text>
+  <line x1="580" y1="261" x2="640" y2="263" class="edge" marker-end="url(#a3)"/>
+  <text x="608" y="254" text-anchor="middle" class="svgtext-s">no</text>
+  <line x1="450" y1="278" x2="450" y2="324" class="edge" marker-end="url(#a3)"/>
+  <text x="462" y="304" class="svgtext-s">yes</text>
+  <line x1="580" y1="348" x2="640" y2="348" class="edge" marker-end="url(#a3)"/>
+  <text x="608" y="341" text-anchor="middle" class="svgtext-s">no</text>
+  <line x1="450" y1="372" x2="450" y2="408" class="edge" marker-end="url(#a3)"/>
+  <text x="462" y="394" class="svgtext-s">yes</text>
+  </g>
+</svg>
+<figcaption>Figure 3. The decision procedure applied to all 83 sites.</figcaption>
+</figure>
+
+<p><strong>Reading it.</strong> Every site exits on one of the four "leave" branches; none
+reaches the green box. Per-branch counts are deliberately not printed: a handful of sites
+fail more than one test (<code>quest_algorithm.py:109</code> fails both (b) and (d);
+<code>muse_spark_int4_moe.py:112</code> fails both (a) and (d)), so any split of 83 into four
+buckets depends on which failure you call primary. Count the table rows above for the exact
+membership. The shape of the result is the point: <code>nonzero</code> is only worth removing
+when the host does <em>not</em> need the count, and in SGLang's runtime the host almost
+always does need it — to size an allocation, a kernel grid, or a gather. The one place where
+the count is known in advance, <code>layers/moe/paged_experts/runners.py:254</code>, already
+uses <code>torch.nonzero_static(size=num_entries)</code>.</p>
+
+<h2 id="contract">7. Behavioural contract</h2>
+<p>What callers may rely on after this change:</p>
+<ul>
+<li>Nothing changed. Both edits are comments. <code>VLChatProcessor.process_one</code> and
+<code>adaptive_enc_mask</code> produce bit-identical results, on identical devices, with
+identical dtypes and shapes, for every input.</li>
+<li><code>adaptive_enc_mask</code> still returns a <strong>host</strong> tensor. Its caller,
+<code>phi4mm_audio.AudioEmbedding.forward_embeddings</code>, still owns the host-to-device
+copy.</li>
+<li><code>VLChatProcessor.process_one</code> still returns host tensors in
+<code>VLChatProcessorOutput</code>.</li>
+</ul>
+<p>What the comments newly assert, and what a future change must therefore preserve or
+re-check:</p>
+<ul>
+<li><code>janus_pro.py</code>: <code>input_ids</code> in <code>process_one</code> is
+host-resident. If Janus-Pro preprocessing is ever moved onto a device, line 455 becomes a
+genuine per-request sync and <code>add_image_token</code>'s Python loop becomes a per-image
+sync.</li>
+<li><code>phi4mm_utils.py</code>: <code>adaptive_enc_mask</code> builds on the host, and
+<code>chunk_start_idx</code> partitions <code>[0, x_len)</code> so that exactly one column
+per row is true. Passing a decreasing <code>chunk_start_idx</code>, or one that does not
+start at 0, violates the partition and makes <code>idx</code> the wrong length.</li>
+</ul>
+<p>Intentionally left unchanged:</p>
+<ul>
+<li>All 81 other surveyed sites, for the reasons tabulated above.</li>
+<li><code>models/gemma3_mm.py</code> — the quoted line was already removed by #10707.</li>
+<li>The <code>nonzero(as_tuple=False)</code> / <code>nonzero()</code> spelling everywhere.
+Switching to <code>as_tuple=True</code> is an allocation micro-change, not a sync
+change.</li>
+<li><code>adaptive_enc_mask</code>'s per-forward cost. It rebuilds an
+<code>[x_len, x_len]</code> host bool mask and copies it to the device on every
+audio-encoder forward even though the result depends only on
+<code>(seq_len, batch_size, chunk_size, left_chunk)</code>. Caching it is a real
+optimization and a separate change; it is unrelated to <code>nonzero</code> and is not
+attempted here.</li>
+</ul>
+
+<h2 id="testing">8. Testing and verification</h2>
+
+<h3>What was run</h3>
+<p>The claims in both comments were verified by re-implementing
+<code>adaptive_enc_mask</code> standalone (no <code>sglang</code> import) against CPU-only
+<code>torch</code> 2.4.1 and checking the three properties the comments assert:</p>
+<pre><code>python3 /tmp/v9889/check.py</code></pre>
+<p>Output:</p>
+<pre><code>torch 2.4.1 cuda avail: False
+janus input_ids device: cpu | mask device: cpu | nonzero device: cpu | shape: (2, 1)
+x_len=  48 chunk= 18 csi=[0, 18, 36] one_true=True len_ok=True ==argmax:True ==as_tuple:True devices=cpu/cpu
+x_len=   1 chunk= 18 csi=[0] one_true=True len_ok=True ==argmax:True ==as_tuple:True devices=cpu/cpu
+x_len=  18 chunk= 18 csi=[0] one_true=True len_ok=True ==argmax:True ==as_tuple:True devices=cpu/cpu
+x_len= 100 chunk=  7 csi=[0, 7, 14, 21, 28, 35] one_true=True len_ok=True ==argmax:True ==as_tuple:True devices=cpu/cpu
+x_len=   5 chunk=  1 csi=[0, 1, 2, 3, 4] one_true=True len_ok=True ==argmax:True ==as_tuple:True devices=cpu/cpu
+adaptive [0,10,15,45] x_len=50: per-row True counts unique: [1] | idx len: 50
+duplicate [0,10,10,45] x_len=50: per-row True counts unique: [1] | idx len: 50 (x_len=50)</code></pre>
+<p>That establishes:</p>
+<ol>
+<li><code>torch.LongTensor(python_list)</code> is on <code>cpu</code>, and so are the mask
+and the <code>nonzero</code> result — the Janus-Pro claim.</li>
+<li>For every <code>chunk_start_idx</code> the real caller can produce
+(<code>np.arange(0, seq_len, chunk)</code>), including the single-chunk and
+<code>chunk == 1</code> degenerate cases, exactly one column per row is true and
+<code>idx</code> has length <code>x_len</code> — the Phi-4-MM partition claim.</li>
+<li><code>.nonzero()[:, 1]</code>, <code>.nonzero(as_tuple=True)[1]</code> and
+<code>argmax(dim=1)</code> agree exactly on all of those inputs, including the docstring's
+"adaptive chunk size <code>[0,10,15,45]</code>" case and a duplicated start index. So the
+rewrite the issue hints at is <em>correct</em> here; it is simply not <em>useful</em>,
+because the input is on the host.</li>
+</ol>
+<p>Line numbers in the survey table were re-grepped after the last edit. Lint:</p>
+<pre><code>/workshop/tools/run-precommit.sh /workshop/work/9889 \
+  python/sglang/srt/configs/janus_pro.py \
+  python/sglang/srt/models/phi4mm_utils.py \
+  contrib-docs/issue-9889-remove-nonzero-host-sync/*
+/usr/bin/python3.13 -m compileall -q \
+  python/sglang/srt/configs/janus_pro.py python/sglang/srt/models/phi4mm_utils.py</code></pre>
+
+<h3>What was not run, and why</h3>
+<ul>
+<li><strong>No GPU.</strong> The sandbox has no CUDA device, so the central claim of the
+issue — that <code>nonzero</code> on a CUDA tensor stalls the host — was not measured here.
+It is PyTorch's documented behaviour and the repo already encodes it in several
+comments.</li>
+<li><strong>No profiler trace.</strong> The issue suggests profiling. Confirming a
+<em>negative</em> (these sites do not sync) by profiling needs a GPU and the two models;
+<code>zzhbrr</code> did the equivalent by single-stepping a live run and reported CPU
+tensors at both sites.</li>
+<li><strong>No SGLang test suite.</strong> <code>sglang</code> is not installed and cannot be
+installed in this sandbox (2 CPUs, ~7 GB RAM, Python 3.9 default). Neither Janus-Pro nor
+Phi-4-MM was served.</li>
+<li><strong>No new unit test.</strong> Both edits are comments, so there is no behaviour to
+regress. If a reviewer wants the host-residency invariant pinned in CI, the natural home is a
+new <code>test/registered/unit/models/test_phi4mm_utils.py</code> asserting
+<code>adaptive_enc_mask(...).device.type == "cpu"</code> and that each row of the returned
+mask matches a reference implementation; <code>adaptive_enc_mask</code> is a pure function
+and needs no weights, so it fits the CPU-only rules in
+<code>test/registered/unit/README.md</code>.</li>
+</ul>
+<p>A reviewer with an H100 and the two checkpoints can confirm the negative directly:</p>
+<pre><code><span class="com"># Janus-Pro: no sync in the tokenizer process</span>
+python3 -m sglang.launch_server --model-path deepseek-ai/Janus-Pro-7B \
+  --trust-remote-code --port 30000
+<span class="com"># Phi-4-MM: audio encoder forward</span>
+python3 -m sglang.launch_server --model-path microsoft/Phi-4-multimodal-instruct \
+  --trust-remote-code --port 30000</code></pre>
+<p>and, in either server process, wrap the forward in
+<code>torch.cuda.set_sync_debug_mode("warn")</code> — the mechanism
+<code>python/sglang/multimodal_gen/test/unit/host_sync_guard.py</code> uses for its
+<code>no_cuda_sync</code> guard — then check that no warning names
+<code>janus_pro.py</code> or <code>phi4mm_utils.py</code>.</p>
+
+<h2 id="risk">9. Risk, blast radius and rollback</h2>
+<table>
+<tr><th>Aspect</th><th>Assessment</th></tr>
+<tr><td>Runtime behaviour</td><td>None. Both hunks are comment-only; the Python bytecode is unchanged.</td></tr>
+<tr><td>Hardware / backends</td><td>None. No device-specific code, no kernel, no dispatch.</td></tr>
+<tr><td>Models</td><td>Janus-Pro and Phi-4-multimodal are the only files touched, and only their comments.</td></tr>
+<tr><td>Blast radius</td><td>Two files, five added lines, zero removed lines.</td></tr>
+<tr><td>Rollback</td><td><code>git revert</code> the commit, or delete the five comment lines. Nothing depends on them.</td></tr>
+<tr><td>Residual risk</td><td>The comments are assertions about code the sandbox could not execute. If <code>torch.LongTensor</code> or <code>torch.arange</code> semantics were to change, or if a future refactor moved either call site onto a device without updating the comment, the comment would become wrong — which is a documentation defect, not a runtime one.</td></tr>
+</table>
+<p>The genuine risk of this branch is the opposite of a code risk: by concluding "leave it
+alone", it forgoes any speedup. That is the intended outcome. The issue's own guidance is
+that a rewrite of a non-syncing site "will do nothing and using some more advanced pytorch
+operations might be even more overhead".</p>
+
+<h2 id="references">10. References</h2>
+<ul>
+<li>Upstream issue: <a href="https://github.com/sgl-project/sglang/issues/9889">sgl-project/sglang#9889</a></li>
+<li>Related, merged: <a href="https://github.com/sgl-project/sglang/pull/10707">#10707</a> —
+<code>[Feature] Support bidirectional attention for Gemma-3</code>, which rewrote
+<code>prepare_attn_masks</code> and removed the <code>gemma3_mm.py</code> call site the issue
+quotes</li>
+<li>Related, closed unmerged: <a href="https://github.com/sgl-project/sglang/pull/19635">#19635</a> —
+<code>[Performance] Remove/replace torch.nonzero() where appropriate</code>, the mechanical
+<code>as_tuple=True</code> substitution this branch deliberately does not repeat</li>
+<li>Related discussion: <a href="https://github.com/sgl-project/sglang/issues/10309">#10309</a> —
+<code>Question about the multimodal attention mask in Gemma-3</code></li>
+<li>PyTorch reference:
+<a href="https://docs.pytorch.org/docs/2.8/generated/torch.nonzero.html#torch.nonzero"><code>torch.nonzero</code></a>,
+linked from the issue's caution box, which documents that the call forces a host-device
+synchronization when its input is a CUDA tensor</li>
+</ul>
+
+<p>Files changed by this branch:</p>
+<ul>
+<li><code>python/sglang/srt/configs/janus_pro.py</code> — comment at <code>:453-454</code></li>
+<li><code>python/sglang/srt/models/phi4mm_utils.py</code> — comment at <code>:75-77</code></li>
+<li><code>contrib-docs/issue-9889-remove-nonzero-host-sync/</code> — this doc section</li>
+</ul>
+
+<p>Files read but not changed, cited above:</p>
+<ul>
+<li><code>python/sglang/srt/models/phi4mm_audio.py:505,543</code> — the only caller of <code>adaptive_enc_mask</code></li>
+<li><code>python/sglang/srt/models/gemma3_mm.py:202,397</code> — the rewritten <code>prepare_attn_masks</code></li>
+<li><code>python/sglang/srt/layers/moe/paged_experts/runners.py:254</code> — the in-repo <code>nonzero_static</code> precedent</li>
+<li><code>python/sglang/srt/layers/attention/hybrid_linear_attn_backend.py:221</code>,
+<code>python/sglang/srt/layers/attention/qwen_sparse_attn_backend.py:1534</code>,
+<code>python/sglang/srt/layers/attention/mamba/mamba2_metadata.py:93</code>,
+<code>python/sglang/srt/layers/dcp/planner.py:122</code>,
+<code>python/sglang/srt/mem_cache/pool_host/page_interleave.py:98</code> — the existing
+convention for commenting sync behaviour</li>
+<li><code>python/sglang/multimodal_gen/test/unit/host_sync_guard.py</code> — the repo's
+<code>no_cuda_sync</code> / <code>forbid_host_syncs</code> guards, which already list
+<code>torch.Tensor.nonzero</code>, <code>torch.nonzero</code> and <code>torch.argwhere</code>
+as host reads</li>
+<li><code>docs/docs/developer_guide/contribution_guide.mdx:235</code> — "Minimize device
+synchronization. Reduce expensive CPU-GPU synchronization operations, such as
+<code>tensor.item()</code> or <code>tensor.cpu()</code>, whenever possible. Use vectorized
+code."</li>
+<li><code>.claude/rules/comment-style.md</code> — the one-or-two-line cap and the "genuinely
+intricate invariant" exception the Phi-4-MM comment relies on</li>
+<li><code>test/registered/unit/README.md</code> — unit test placement rules</li>
+</ul>
+
+<p>Repo skills consulted: <code>.agents/skills/code-cleanup/SKILL.md</code>, which classifies
+this as a behaviour-preserving change and points to
+<code>.claude/rules/comment-style.md</code> for comment-only diffs.
+<code>write-sglang-test</code> was not needed, since no test was added;
+<code>test/registered/unit/README.md</code> was read directly for the placement note
+above.</p>
+
+</body>
+</html>

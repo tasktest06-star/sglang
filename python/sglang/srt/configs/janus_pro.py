@@ -450,6 +450,8 @@ class VLChatProcessor(ProcessorMixin):
 
         # add image tokens to the input_ids
         image_token_mask: torch.Tensor = (input_ids == self.image_id).to(torch.bool)
+        # input_ids is host-resident, built from the tokenizer's list above,
+        # so this nonzero() reads host memory and syncs no device stream.
         image_indices = image_token_mask.nonzero()
         input_ids, num_image_tokens = self.add_image_token(
             image_indices=image_indices,

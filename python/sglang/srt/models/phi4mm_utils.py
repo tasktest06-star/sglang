@@ -72,6 +72,9 @@ def adaptive_enc_mask(x_len, chunk_start_idx, left_window=0, right_window=0):
         chunk_start_idx, (0, 1), value=x_len
     )  # append x_len to the end, so it becomes [0,18,36,48, x_len]
     seq_range = torch.arange(0, x_len).unsqueeze(-1)  # seq_range size: [x_len, 1]
+    # Every tensor here is host-resident, and the caller moves only the finished
+    # mask to the device, so this nonzero() reads host memory and syncs no stream.
+    # Chunk ranges partition [0, x_len), so [:, 1] is each row's one chunk index.
     idx = ((seq_range < end_pad) & (seq_range >= start_pad)).nonzero()[
         :, 1
     ]  # idx size: [x_len]
