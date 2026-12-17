@@ -47,6 +47,16 @@ def _strided_rows(num_slots, row_shape, slot_stride):
     )
 
 
+def _plain_kv_pool(access, *, needs_global_scale=False):
+    """A pool stub that hands the backend one resolved attention access."""
+    return SimpleNamespace(
+        get_kv_cache_quant_method=lambda: SimpleNamespace(
+            resolve_attention_access=lambda *args: access,
+            needs_global_scale=lambda: needs_global_scale,
+        )
+    )
+
+
 def _fake_runner(*, req_to_token_row_width, kv_cache_dtype=torch.bfloat16, model=None):
     return SimpleNamespace(
         model_config=SimpleNamespace(
@@ -65,6 +75,11 @@ def _fake_runner(*, req_to_token_row_width, kv_cache_dtype=torch.bfloat16, model
             row_width=req_to_token_row_width,
             req_to_token=torch.zeros((2, req_to_token_row_width)),
         ),
+        token_to_kv_pool=_plain_kv_pool(
+            SimpleNamespace(kind=trtllm_mha_backend.KVCacheAttentionAccessKind.PLAIN)
+        ),
+        runner_ids=SimpleNamespace(is_translating=False, is_fused_draft=False),
+        sliding_window_size=None,
         device="cpu",
         is_draft_worker=False,
         max_running_requests=4,
@@ -72,9 +87,18 @@ def _fake_runner(*, req_to_token_row_width, kv_cache_dtype=torch.bfloat16, model
     )
 
 
-def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
+def _construct_backend(
+    runner,
+    *,
+    configured=0,
+    xqa=False,
+    native_fp4=False,
+    buffer_names=None,
+    skip_prefill=False,
+):
     """Build a TRTLLMHAAttnBackend on CPU; returns it and the mocked
-    ``_init_full_attn_kv_splits``."""
+    ``_init_full_attn_kv_splits``. Every ``get_buffer`` name the constructor
+    asks for is appended to ``buffer_names`` when one is given."""
     access = (
         SimpleNamespace(
             kind=trtllm_mha_backend.KVCacheAttentionAccessKind.NATIVE_FP4,
@@ -83,24 +107,12 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
         if native_fp4
         else SimpleNamespace(kind=trtllm_mha_backend.KVCacheAttentionAccessKind.PLAIN)
     )
-
-    def parent_init(backend, model_runner, *args, **kwargs):
-        backend.req_to_token_pool = model_runner.req_to_token_pool
-        backend.max_kv_len = model_runner.req_to_token_pool.row_width
-        backend.kv_cache_quant_method = SimpleNamespace(
-            resolve_attention_access=lambda *args: access
-        )
-        backend.runner_ids = SimpleNamespace(is_translating=False, is_fused_draft=False)
+    runner.token_to_kv_pool = _plain_kv_pool(access)
 
     with contextlib.ExitStack() as stack:
         stack.enter_context(
             trtllm_mha_backend.envs.SGLANG_TRTLLM_MHA_FULL_ATTN_KV_SPLITS.override(
                 configured
-            )
-        )
-        stack.enter_context(
-            patch.object(
-                trtllm_mha_backend.FlashInferAttnBackend, "__init__", parent_init
             )
         )
         stack.enter_context(
@@ -119,12 +131,14 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
                 ),
             )
         )
+
+        def fake_get_buffer(name, factory):
+            if buffer_names is not None:
+                buffer_names.append(name)
+            return torch.ones(1)
+
         stack.enter_context(
-            patch.object(
-                trtllm_mha_backend,
-                "get_buffer",
-                side_effect=lambda *args: torch.ones(1),
-            )
+            patch.object(trtllm_mha_backend, "get_buffer", fake_get_buffer)
         )
         stack.enter_context(
             patch.object(
@@ -183,7 +197,7 @@ def _construct_backend(runner, *, configured=0, xqa=False, native_fp4=False):
         initialize = stack.enter_context(
             patch.object(TRTLLMHAAttnBackend, "_init_full_attn_kv_splits")
         )
-        return TRTLLMHAAttnBackend(runner), initialize
+        return TRTLLMHAAttnBackend(runner, skip_prefill=skip_prefill), initialize
 
 
 class TestTRTLLMHAPagedKV(unittest.TestCase):
@@ -712,6 +726,123 @@ class TestTRTLLMHAEncoderOnlyVerifyFold(CustomTestCase):
                 torch.testing.assert_close(
                     folded_out, expanded_out, atol=1e-6, rtol=1e-6
                 )
+
+
+# Every attribute FlashInferAttnBackend.__init__ used to set that nothing on the
+# trtllm_mha path reads: the prefill/decode wrappers, the indices updaters and
+# the FlashInfer-only scalars and plan buffers they need. Their presence means
+# the backend is building FlashInfer state it never uses again.
+_FLASHINFER_ONLY_ATTRIBUTES = frozenset(
+    {
+        "_model_config",
+        "_swa_space",
+        "cpu_req_pool_indices",
+        "decode_backend",
+        "decode_split_tile_size",
+        "decode_use_tensor_cores",
+        "decode_uses_dequant_workspace",
+        "decode_wrappers",
+        "disable_cuda_graph_kv_split",
+        "dispatch_reason",
+        "dllm_config",
+        "dllm_graph_indices_updater_prefill",
+        "dllm_graph_ragged_wrappers",
+        "dq_page_table",
+        "dq_paged_kernel_lens",
+        "draft_extend_cuda_graph_metadata",
+        "enable_deterministic",
+        "enable_mis",
+        "flashinfer_kv_cache_dtype",
+        "full_cg_prefill_wrappers",
+        "indices_updater_decode",
+        "indices_updater_prefill",
+        "is_dllm_model",
+        "is_multimodal",
+        "kv_indptr",
+        "kv_last_page_len",
+        "num_wrappers",
+        "prefill_backend",
+        "prefill_cuda_graph_metadata",
+        "prefill_split_tile_size",
+        "prefill_uses_dequant_workspace",
+        "prefill_wrappers_paged",
+        "prefill_wrappers_ragged",
+        "prefill_wrappers_verify",
+        "qo_indptr",
+        "use_paged",
+    }
+)
+
+
+class TestTRTLLMHAAttnBackendConstruction(CustomTestCase):
+    """trtllm_mha binds its own pool plumbing instead of inheriting
+    FlashInferAttnBackend's constructor (upstream issue #28808)."""
+
+    def test_backend_is_a_plain_attention_backend(self):
+        from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
+        from sglang.srt.layers.attention.flashinfer_backend import FlashInferAttnBackend
+
+        self.assertTrue(issubclass(TRTLLMHAAttnBackend, AttentionBackend))
+        self.assertFalse(issubclass(TRTLLMHAAttnBackend, FlashInferAttnBackend))
+
+    def test_construction_binds_the_pool_plumbing_other_code_reads(self):
+        runner = _fake_runner(req_to_token_row_width=64)
+        backend, _ = _construct_backend(runner)
+
+        # Read off a backend instance by the draft chain, the runner-id binder,
+        # the hybrid wrappers, flashinfer_autotune and the TRT-LLM kernels.
+        self.assertIs(backend.req_to_token_pool, runner.req_to_token_pool)
+        self.assertIs(backend.token_to_kv_pool, runner.token_to_kv_pool)
+        self.assertIs(backend.runner_ids, runner.runner_ids)
+        self.assertIs(backend.req_to_token, runner.req_to_token_pool.req_to_token)
+        self.assertEqual(backend.max_kv_len, 64)
+        self.assertIsNotNone(backend.kv_cache_quant_method)
+        self.assertFalse(backend.skip_prefill)
+        self.assertFalse(backend.use_sliding_window_kv_pool)
+        self.assertIsNone(backend._swa_kv_pool)
+        self.assertEqual(backend.page_size, 16)
+        self.assertEqual(backend.max_num_pages, 4)
+        self.assertEqual(backend.device, "cpu")
+        self.assertEqual(backend.data_type, torch.bfloat16)
+        self.assertEqual(backend.q_data_type, torch.bfloat16)
+        self.assertIsNone(backend.forward_metadata)
+        self.assertEqual(backend.decode_cuda_graph_metadata, {})
+        self.assertTrue(backend.extend_dummy_seqs_capped_by_req_pool)
+        self.assertFalse(backend.needs_cpu_seq_lens)
+
+    def test_skip_prefill_is_recorded_for_draft_step_backends(self):
+        # The draft chain builds every step backend with skip_prefill=True, and
+        # _unread_verify_mask reads the flag back off the instance.
+        step, _ = _construct_backend(
+            _fake_runner(req_to_token_row_width=64), skip_prefill=True
+        )
+        self.assertTrue(step.skip_prefill)
+
+    def test_no_flashinfer_wrappers_or_updaters_are_built(self):
+        backend, _ = _construct_backend(_fake_runner(req_to_token_row_width=64))
+        present = sorted(
+            name for name in _FLASHINFER_ONLY_ATTRIBUTES if hasattr(backend, name)
+        )
+        self.assertEqual(
+            present,
+            [],
+            "trtllm_mha is building FlashInfer state it never uses: "
+            f"{present}. Did the FlashInferAttnBackend base class come back?",
+        )
+
+    def test_only_the_zero_init_trtllm_workspace_is_requested(self):
+        names = []
+        _construct_backend(_fake_runner(req_to_token_row_width=64), buffer_names=names)
+        self.assertIn("trtllm_mha_zero_workspace", names)
+        self.assertNotIn("flashinfer_workspace", names)
+
+    def test_kv_write_scales_follow_the_pool_quantization(self):
+        layer = SimpleNamespace(k_scale="k", v_scale="v")
+        backend, _ = _construct_backend(_fake_runner(req_to_token_row_width=64))
+        self.assertEqual(backend._kv_write_scales(layer), ("k", "v"))
+
+        backend.kv_cache_quant_method = SimpleNamespace(needs_global_scale=lambda: True)
+        self.assertEqual(backend._kv_write_scales(layer), (None, None))
 
 
 if __name__ == "__main__":

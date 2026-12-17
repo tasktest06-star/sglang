@@ -31,11 +31,11 @@ from sglang.kernels.ops.attention.trtllm_mha_page_table import (
 from sglang.kernels.ops.attention.utils import canonicalize_stride
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import (
+    AttentionBackend,
     SharedReadEnds,
     resolve_window_kv_pool,
 )
 from sglang.srt.layers.attention.flashinfer_backend import (
-    FlashInferAttnBackend,
     FlashInferMultiStepDraftBackend,
 )
 from sglang.srt.layers.attention.trtllm_mha_decode_groups import (
@@ -221,8 +221,20 @@ class TRTLLMMHAMetadata:
     fmha_v2_block_tables: Optional[dict] = None
 
 
-class TRTLLMHAAttnBackend(FlashInferAttnBackend):
-    """TRTLLM MHA attention kernel from flashinfer."""
+class TRTLLMHAAttnBackend(AttentionBackend):
+    """TRTLLM MHA attention kernel from flashinfer.
+
+    This used to subclass ``FlashInferAttnBackend`` for its ``__init__`` alone:
+    every attention method is overridden here, and the parent's prefill/decode
+    wrappers and indices updaters are never called on this path. The pool
+    plumbing the parent did share is bound directly in ``__init__`` below.
+    """
+
+    # Carried over from FlashInferAttnBackend, which set it for its preallocated
+    # kv_indptr/qo_indptr. This backend keeps no per-seq extend buffer, so the
+    # cap is conservative rather than required; kept so dummy extend batches
+    # (flashinfer_autotune) keep the batch size they have today.
+    extend_dummy_seqs_capped_by_req_pool: bool = True
 
     # Build the page table on-device from seq_lens (incl. the SWA-translated table
     # via the full->SWA lookup; see _fill_page_table_device), so we never need the
@@ -261,8 +273,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         speculative_step_id: int = 0,
         window_kv_indptr_buf: Optional[torch.Tensor] = None,
     ):
-        # Capture workspace size before super().__init__() to preserve user's
-        # SGLANG_FLASHINFER_WORKSPACE_SIZE setting (may be overridden by parent)
+        super().__init__()
+        # SGLANG_FLASHINFER_WORKSPACE_SIZE sizes this backend's own workspace
+        # (allocated further down); the shared FlashInfer workspace is not used.
         env_var = envs.SGLANG_FLASHINFER_WORKSPACE_SIZE
         workspace_size_bytes = (
             env_var.get()
@@ -270,13 +283,23 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             else DEFAULT_WORKSPACE_SIZE_MB * 1024 * 1024
         )
 
-        super().__init__(
-            model_runner,
-            skip_prefill,
-            kv_indptr_buf,
-            kv_last_page_len_buf,
-            window_kv_indptr_buf=window_kv_indptr_buf,
-        )
+        # Pool plumbing, bound the way every leaf backend binds it (see
+        # FlashAttentionBackend.__init__). kv_indptr_buf / kv_last_page_len_buf /
+        # window_kv_indptr_buf stay in the signature because the draft chain
+        # (TRTLLMHAAttnMultiStepDraftBackend) hands every step backend a row of
+        # its shared buffers; the TRTLLM kernels read the page table this
+        # backend builds on device instead, so nothing here consumes them.
+        self.req_to_token_pool = model_runner.req_to_token_pool
+        self.max_kv_len = self.req_to_token_pool.row_width
+        self.token_to_kv_pool = model_runner.token_to_kv_pool
+        self.runner_ids = model_runner.runner_ids
+        self.kv_cache_quant_method = self.token_to_kv_pool.get_kv_cache_quant_method()
+        self.skip_prefill = skip_prefill
+        assert not (
+            model_runner.sliding_window_size is not None
+            and model_runner.model_config.is_encoder_decoder
+        ), "Sliding window and cross attention are not supported together"
+
         self.prefill_kv_access = self.kv_cache_quant_method.resolve_attention_access(
             "prefill", "trtllm_mha"
         )
@@ -402,6 +425,7 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         # SWA hybrid models split the KV cache into full and SWA pools with
         # separate index spaces; SWA layers need a translated page_table.
         self._swa_kv_pool = resolve_window_kv_pool(model_runner)
+        self.use_sliding_window_kv_pool = self._swa_kv_pool is not None
         # Raw full->swa index mapping tensor for the fused cuda-graph
         # metadata kernel (gather + // page_size happen on device). The unified
         # pool has no token-level mapping, so this is a static-pool mechanism.
@@ -1001,6 +1025,13 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         k_scale = self._get_scalar_scale(layer, "k_scale_float", "k_scale")
         v_scale = self._get_scalar_scale(layer, "v_scale_float", "v_scale")
         return q_scale * k_scale * layer.scaling, v_scale
+
+    def _kv_write_scales(self, layer: RadixAttention):
+        """The per-layer K/V scales a KV-cache write takes, or (None, None)
+        when the pool quantizes with a global scale of its own."""
+        if self.kv_cache_quant_method.needs_global_scale():
+            return None, None
+        return layer.k_scale, layer.v_scale
 
     def init_cuda_graph_state(
         self,

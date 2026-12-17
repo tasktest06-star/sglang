@@ -1,0 +1,783 @@
+<html xmlns:o="urn:schemas-microsoft-com:office:office"
+      xmlns:w="urn:schemas-microsoft-com:office:word"
+      xmlns="http://www.w3.org/TR/REC-html40">
+<head>
+<meta charset="utf-8">
+<meta name="ProgId" content="Word.Document">
+<meta name="Generator" content="Microsoft Word">
+<!--[if gte mso 9]><xml><w:WordDocument><w:View>Print</w:View></w:WordDocument></xml><![endif]-->
+<style>@page WordSection1 { size: 21cm 29.7cm; margin: 2cm; }
+ div.WordSection1 { page: WordSection1; }
+ body { font-family: Calibri, sans-serif; font-size: 11pt; }
+ pre { font-family: Consolas, monospace; font-size: 9pt; background: #f5f5f5;
+       border: 1pt solid #ddd; padding: 6pt; }
+ table { border-collapse: collapse; }
+ td, th { padding: 3pt 5pt; vertical-align: top; font-size: 9.5pt; }
+ th { background: #eeeeee; }
+ h1 { font-size: 18pt; }
+ h2 { font-size: 14pt; }
+ h3 { font-size: 12pt; }
+ h4 { font-size: 11pt; }
+ .kept { background: #e6f4ea; }
+ .drop { background: #ffe9e6; }
+ .box  { background: #eef3f8; }
+ .arrow { text-align: center; font-size: 12pt; }
+ .caption { font-size: 9.5pt; color: #555555; }</style>
+</head>
+<body><div class="WordSection1">
+
+<h1>Issue 28808 &#8212; TRTLLMHAAttnBackend should not inherit from FlashInferAttnBackend</h1>
+<p class="caption">Branch documentation for <b>refactor/issue-28808-trtllm-mha-inheritance</b>.</p>
+
+<h2>1. Summary</h2>
+<p><b>TRTLLMHAAttnBackend</b> subclassed <b>FlashInferAttnBackend</b> but overrode every attention
+method, so the only thing the inheritance bought was the parent's <tt>__init__</tt>. That constructor
+also built three prefill wrapper sets, a decode wrapper set, two <tt>FlashInferIndicesUpdater*</tt>
+objects and the shared <tt>flashinfer_workspace</tt> buffer, none of which the TRT-LLM kernels ever
+touch. This branch re-parents the class to <b>AttentionBackend</b> and binds the pool plumbing that was
+genuinely shared directly in the child <tt>__init__</tt>, the way every other leaf backend binds it.</p>
+
+<table border="1">
+<tr><th>Field</th><th>Value</th></tr>
+<tr><td>Issue</td><td>sgl-project/sglang#28808 &#8212; "Refactor: TRTLLMHAAttnBackend should not inherit from FlashInferAttnBackend when reuse is small" (label: good first issue)</td></tr>
+<tr><td>Upstream link</td><td>https://github.com/sgl-project/sglang/issues/28808</td></tr>
+<tr><td>Branch</td><td>refactor/issue-28808-trtllm-mha-inheritance</td></tr>
+<tr><td>Type</td><td>Refactor (behaviour preserving)</td></tr>
+<tr><td>Affected modules</td><td>python/sglang/srt/layers/attention/trtllm_mha_backend.py; python/sglang/srt/layers/attention/flashinfer_backend.py (one annotation); two registered tests</td></tr>
+</table>
+
+<h2>2. Background</h2>
+
+<h3>What an attention backend is in SGLang</h3>
+<p>A forward pass through a decoder layer computes attention over a KV cache that SGLang keeps in a paged
+pool. The arithmetic is done by a vendor kernel &#8212; FlashAttention, FlashInfer, Triton, TensorRT-LLM
+&#8212; and each kernel family wants its inputs in a different shape: some want a
+<tt>kv_indptr</tt>/<tt>kv_indices</tt> CSR pair, some want a <tt>[batch, pages]</tt> page table, some want
+a pre-planned "wrapper" object that caches a tiling decision.</p>
+<p>An attention backend is the adapter between SGLang's scheduler state and one kernel family. It is a
+plain Python object created once per model runner, and it has three jobs:</p>
+<ol>
+<li><b>Bind the pools.</b> <tt>req_to_token_pool</tt> maps a request slot to its token slots;
+<tt>token_to_kv_pool</tt> owns the KV tensors; <tt>runner_ids</tt> translates virtual token ids to
+physical slots. Every backend stores references to these, because its per-iteration metadata is built
+from them.</li>
+<li><b>Build per-iteration metadata</b> (<tt>init_forward_metadata*</tt>), including the CUDA-graph
+variants (<tt>init_cuda_graph_state</tt>).</li>
+<li><b>Run the kernel</b> (<tt>forward_extend</tt>, <tt>forward_decode</tt>), dispatched from
+<tt>AttentionBackend.forward</tt>.</li>
+</ol>
+<p>The base class is <tt>AttentionBackend</tt> in
+<tt>python/sglang/srt/layers/attention/base_attn_backend.py:85</tt>. It has no <tt>__init__</tt>; it
+declares the contract (the three metadata hooks, <tt>forward</tt>, the capability flags such as
+<tt>needs_cpu_seq_lens</tt>) and a handful of defaults.</p>
+
+<h3>The two backends in play</h3>
+<p><tt>FlashInferAttnBackend</tt> (<tt>flashinfer_backend.py:357</tt>) drives FlashInfer's general
+kernels. Those kernels are planned: you construct a <tt>BatchPrefillWithPagedKVCacheWrapper</tt>, call
+<tt>plan(...)</tt> with the batch's indptr arrays, then <tt>run(...)</tt>. So its <tt>__init__</tt> builds
+wrapper objects and the <tt>FlashInferIndicesUpdaterPrefill</tt> / <tt>FlashInferIndicesUpdaterDecode</tt>
+helpers that fill the indptr arrays before each <tt>plan</tt>.</p>
+<p><tt>TRTLLMHAAttnBackend</tt> (<tt>trtllm_mha_backend.py:224</tt>) drives FlashInfer's TensorRT-LLM MHA
+entry points &#8212; <tt>trtllm_batch_decode_with_kv_cache</tt>,
+<tt>trtllm_batch_context_with_kv_cache</tt>, <tt>trtllm_fmha_v2_prefill</tt> and XQA. These take a
+<tt>[batch, max_pages]</tt> page table and a workspace buffer directly; there is no plan step and no
+wrapper object. The backend builds the page table on device (<tt>_fill_page_table_device</tt>) so it never
+needs a <tt>seq_lens_cpu</tt> device-to-host sync, which is why it sets
+<tt>needs_cpu_seq_lens = False</tt>.</p>
+
+<h3>Why inheriting for constructor side effects is a design smell</h3>
+<p>Subclassing says "an instance of the child is an instance of the parent", and callers are allowed to
+rely on that: they can <tt>isinstance</tt>-test it, call any parent method on it, and read any attribute
+the parent's <tt>__init__</tt> sets. When you subclass only to reuse a constructor, you take on that whole
+promise to reuse ten lines of field assignment. Three concrete costs showed up here:</p>
+<ul>
+<li><b>Work you pay for and never use.</b> The parent allocated four FlashInfer wrapper objects, two
+indices updaters, three indptr tensors and a shared workspace buffer per instance. With EAGLE speculative
+decoding the draft chain builds one backend per draft step, so the waste multiplies.</li>
+<li><b>Attributes that lie.</b> The parent set <tt>self.prefill_backend = "fa2"</tt> &#8212; a kernel-name
+string. On <tt>HybridAttnBackend</tt>, <tt>prefill_backend</tt> is a nested backend object. Generic code
+that walks <tt>getattr(backend, "prefill_backend", backend)</tt>
+(<tt>python/sglang/srt/models/bailing_moe_v3.py:2228</tt>) therefore followed a string off a TRT-LLM
+backend.</li>
+<li><b>Reasoning cost.</b> The child had to capture <tt>SGLANG_FLASHINFER_WORKSPACE_SIZE</tt> before
+<tt>super().__init__()</tt> because the parent mutates that environment variable for some model
+architectures. That ordering constraint is invisible unless you read the parent.</li>
+</ul>
+
+<h2>3. Root cause / motivation</h2>
+<p>The issue states it plainly:</p>
+<p><i>"TRTLLMHAAttnBackend(FlashInferAttnBackend) [...] inherits from FlashInferAttnBackend, but it reuses
+very little from the parent. Almost all attention-specific behavior is overridden, and some inherited
+setup is allocated-but-never-used."</i></p>
+<p>and</p>
+<p><i>"As a general guideline: do not inherit from FlashInferAttnBackend when the reuse is little &#8212;
+prefer inheriting from the base AttentionBackend and sharing only what is actually common."</i></p>
+<p>Reading the code confirms the shape of the claim, with two corrections (see section 4): the issue's list
+of reused attributes names <tt>max_context_len</tt>, which no longer exists (it is <tt>max_kv_len</tt>
+now), and it names the <tt>kv_indptr</tt> / <tt>kv_last_page_len</tt> buffers as genuinely reused, which
+they are <b>not</b> &#8212; nothing on the TRT-LLM path reads them.</p>
+<p>An earlier attempt at a slice of this issue, PR
+https://github.com/sgl-project/sglang/pull/44102, removed two redundant assignments and was closed without
+merging. Its own description says the inheritance change "is a larger change"; this branch is that
+change.</p>
+
+<h2>4. Code walkthrough &#8212; before</h2>
+
+<h3>4.1 The declaration</h3>
+<p><tt>python/sglang/srt/layers/attention/trtllm_mha_backend.py:224</tt> (on <tt>main</tt>):</p>
+<pre>class TRTLLMHAAttnBackend(FlashInferAttnBackend):
+    """TRTLLM MHA attention kernel from flashinfer."""
+
+    # Build the page table on-device from seq_lens (incl. the SWA-translated table
+    # via the full-&gt;SWA lookup; see _fill_page_table_device), so we never need the
+    # seq_lens_cpu D2H sync; opt out of it, matching trtllm_mla / triton.
+    needs_cpu_seq_lens: bool = False</pre>
+
+<h3>4.2 The constructor hand-off</h3>
+<p><tt>python/sglang/srt/layers/attention/trtllm_mha_backend.py:264</tt> (on <tt>main</tt>):</p>
+<pre>        # Capture workspace size before super().__init__() to preserve user's
+        # SGLANG_FLASHINFER_WORKSPACE_SIZE setting (may be overridden by parent)
+        env_var = envs.SGLANG_FLASHINFER_WORKSPACE_SIZE
+        workspace_size_bytes = (
+            env_var.get()
+            if env_var.is_set()
+            else DEFAULT_WORKSPACE_SIZE_MB * 1024 * 1024
+        )
+
+        super().__init__(
+            model_runner,
+            skip_prefill,
+            kv_indptr_buf,
+            kv_last_page_len_buf,
+            window_kv_indptr_buf=window_kv_indptr_buf,
+        )</pre>
+<p>The comment on the first line is the tell: the child is defending itself against a side effect of the
+constructor it is calling.</p>
+
+<h3>4.3 What the parent allocated and the child discarded</h3>
+<p><tt>flashinfer_backend.py:498</tt> (on <tt>main</tt>) &#8212; the shared workspace the child replaces four
+hundred lines later:</p>
+<pre>        # Allocate buffers
+        # different from flashinfer zero_init_global_workspace_buffer
+        global_workspace_buffer = get_buffer(
+            "flashinfer_workspace",
+            lambda: torch.empty(
+                envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.get(),
+                dtype=torch.uint8,
+                device=model_runner.device,
+            ),
+        )</pre>
+<p><tt>flashinfer_backend.py:575</tt> (on <tt>main</tt>) &#8212; the wrapper objects:</p>
+<pre>        # Sliding/full or decoder/cross-attention layers use separate plans.
+        self.prefill_wrappers_ragged = []
+        self.prefill_wrappers_paged = []
+        self.prefill_wrappers_verify = []
+        self.decode_wrappers = []
+        for wrapper_id in range(self.num_wrappers):
+            if not skip_prefill:
+                self.prefill_wrappers_ragged.append(
+                    BatchPrefillWithRaggedKVCacheWrapper(
+                        self.workspace_buffer,</pre>
+<p><tt>flashinfer_backend.py:636</tt> (on <tt>main</tt>) &#8212; the indices updaters, which exist only to fill
+the indptr arrays before a FlashInfer <tt>plan()</tt> call:</p>
+<pre>        if not skip_prefill:
+            self.indices_updater_prefill = FlashInferIndicesUpdaterPrefill(
+                model_runner, self
+            )  # for verify</pre>
+<p><tt>flashinfer_backend.py:462</tt> (on <tt>main</tt>) &#8212; the environment mutation the child's
+pre-<tt>super()</tt> read defends against:</p>
+<pre>        # Qwen2/Qwen3 models require higher flashinfer workspace size
+        if (
+            "Qwen2ForCausalLM" in model_runner.model_config.hf_config.architectures
+            ...
+        ):
+            envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.set(512 * 1024 * 1024)</pre>
+<p>And <tt>trtllm_mha_backend.py:379</tt> (on <tt>main</tt>) &#8212; the child then throws the parent's
+workspace away:</p>
+<pre>        self.workspace_buffer = get_buffer(
+            "trtllm_mha_zero_workspace",
+            lambda: torch.zeros(
+                semaphore_bytes + self.workspace_size,
+                dtype=torch.uint8,
+                device=model_runner.device,
+            ),
+        )</pre>
+
+<h3>4.4 Attribute provenance inventory</h3>
+<p>Produced by walking the AST of <tt>TRTLLMHAAttnBackend</tt>, <tt>SdsaAttnBackend</tt>,
+<tt>TRTLLMHAAttnMultiStepDraftBackend</tt> and <tt>AttentionBackend</tt> (every <tt>self.X</tt> read and
+write, every <tt>self.m()</tt> call), not by reading the issue. Line numbers in "Read by" are from the
+branch.</p>
+
+<h4>Instance attributes the child needs from outside its own __init__</h4>
+<table border="1">
+<tr><th>Attribute</th><th>Defined before</th><th>Read by</th><th>Defined after</th></tr>
+<tr><td>req_to_token_pool</td><td>FlashInfer __init__:377</td><td>trtllm_mha_backend.py:293; external: hybrid_linear_attn_backend.py:1772, srt/dllm/attention.py:169, kernel_plugins/nvidia/eagle_binding.py:355, intel_amx_backend.py:455</td><td>child __init__:292</td></tr>
+<tr><td>max_kv_len</td><td>FlashInfer __init__:378</td><td>trtllm_mha_backend.py:372, 447, 1154, 1922, 2329, 2354, 2402, 2457; FlashInferMultiStepDraftBackend.__init__:2798 reads attn_backends[0].max_kv_len</td><td>child __init__:293</td></tr>
+<tr><td>token_to_kv_pool</td><td>FlashInfer __init__:379</td><td>trtllm_mha_backend.py:296, 1994, 1999; base kv_layers property</td><td>child __init__:294</td></tr>
+<tr><td>runner_ids</td><td>FlashInfer __init__:380 (base default None at base_attn_backend.py:158)</td><td>trtllm_mha_backend.py:432, 912, 1380, 1524, ...; mem_cache/kv/alloc/runner_ids.py:854 asserts identity</td><td>child __init__:295</td></tr>
+<tr><td>kv_cache_quant_method</td><td>FlashInfer __init__:393</td><td>trtllm_mha_backend.py:303, 306, 752, 753, 770, 771, 1032, 1878</td><td>child __init__:296</td></tr>
+<tr><td>skip_prefill</td><td>FlashInfer __init__:445</td><td>trtllm_mha_backend.py:1152 (_unread_verify_mask)</td><td>child __init__:297</td></tr>
+<tr><td>use_sliding_window_kv_pool</td><td>FlashInfer __init__:386</td><td>trtllm_mha_backend.py:1065, 1289, 1545, 1604, 1793; draft _can_share_draft_metadata:2583; muse_spark/fused/glue.py:190; rocm_muse_spark/attention_kv_write.py:107</td><td>child __init__:428</td></tr>
+<tr><td>_swa_kv_pool</td><td>FlashInfer __init__:381, then re-set by the child</td><td>child only</td><td>child __init__:427 (unchanged)</td></tr>
+<tr><td>page_size</td><td>FlashInfer __init__:444, then re-set by the child</td><td>child, many</td><td>child __init__ (unchanged)</td></tr>
+<tr><td>workspace_buffer</td><td>FlashInfer __init__:515, then replaced by the child</td><td>child; sdsa_backend.py:313</td><td>child __init__ (unchanged)</td></tr>
+<tr><td>prefill_kv_access, decode_kv_access, is_nvfp4_kvcache, forward_metadata, decode_cuda_graph_metadata</td><td>set by the parent, then re-set by the child with different values</td><td>child</td><td>child (unchanged)</td></tr>
+</table>
+
+<h4>Methods the child uses from outside its own body</h4>
+<table border="1">
+<tr><th>Method</th><th>Defined before</th><th>Called at</th><th>Defined after</th></tr>
+<tr><td>forward</td><td>AttentionBackend:414</td><td>the model's RadixAttention</td><td>AttentionBackend (unchanged)</td></tr>
+<tr><td>kv_layers (property)</td><td>AttentionBackend:161</td><td>trtllm_mha_backend.py:542, 1451, 2042, 2075, 2192, 2229</td><td>AttentionBackend (unchanged)</td></tr>
+<tr><td>shared_read_ends</td><td>AttentionBackend:291 via super()</td><td>trtllm_mha_backend.py:265</td><td>AttentionBackend (unchanged)</td></tr>
+<tr><td><b>_kv_write_scales</b></td><td><b>flashinfer_backend.py:1168</b></td><td>trtllm_mha_backend.py:2052, 2202; sdsa_backend.py:240</td><td><b>moved into the child, trtllm_mha_backend.py:1029</b></td></tr>
+</table>
+
+<h4>Class attribute inherited from the parent</h4>
+<table border="1">
+<tr><th>Attribute</th><th>Before</th><th>Read by</th><th>After</th></tr>
+<tr><td>extend_dummy_seqs_capped_by_req_pool</td><td>flashinfer_backend.py:362 (True; base default is False at base_attn_backend.py:258)</td><td>model_executor/runner/flashinfer_autotune.py:833 reads it off mr.attn_backend; hybrid_attn_backend.py:53, hybrid_linear_attn_backend.py:1778, tbo_backend.py:35, minimax_sparse/hybrid_backend.py:33 propagate it from a child backend</td><td>restated on the child, trtllm_mha_backend.py:237</td></tr>
+</table>
+<p>This is the one easy-to-miss item. It is a class attribute, so it does not appear in any
+<tt>__init__</tt> diff, and dropping it would silently flip <tt>flashinfer_autotune</tt>'s dummy extend
+batch sizing.</p>
+
+<h4>Methods inherited but never reachable on this path</h4>
+<p>Thirteen of them. Only <tt>_kv_write_scales</tt> is reachable, and it is moved. The others are either
+private helpers of parent methods the child overrides (<tt>_create_decode_wrappers</tt>,
+<tt>_create_prefill_wrappers</tt>, <tt>_create_full_cg_prefill_wrappers</tt>,
+<tt>_full_cg_prefill_workspace_bytes</tt>, <tt>_prepare_cuda_graph_metadata</tt>,
+<tt>_get_wrapper_idx</tt>, <tt>_init_forward_metadata_cp</tt>, <tt>_process_multi_item_scoring</tt>,
+<tt>_prepare_dequant_workspace_metadata_for_extend</tt>, <tt>_check_kv_attention_access</tt>) or have
+exactly one caller that cannot see a TRT-LLM backend (<tt>get_cuda_graph_decode_wrappers</tt> &#8212;
+called only on <tt>minicpm/attention_adapter.py:214</tt>'s own FlashInfer backend;
+<tt>prefill_cp_unsupported_reason</tt> &#8212; see below).</p>
+
+<h3>4.5 The isinstance audit</h3>
+<p>An <tt>isinstance</tt> check against the parent anywhere in the tree would block the change, so this was
+checked first:</p>
+<pre>grep -rn "isinstance(.*FlashInferAttnBackend\|issubclass(.*FlashInferAttnBackend" --include=*.py .</pre>
+<p>One hit, <tt>python/sglang/srt/layers/cp/zigzag.py:208</tt>:</p>
+<pre>        if not isinstance(backend, FlashInferAttnBackend):
+            raise ValueError(
+                "Zigzag prefill CP is not validated with "
+                f"{type(backend).__name__} as the full-attention backend."
+            )
+        reason = backend.prefill_cp_unsupported_reason()</pre>
+<p>It is unreachable for a TRT-LLM MHA backend, for three independent reasons:</p>
+<ol>
+<li><tt>zigzag.py:188</tt> returns early unless the configured prefill backend string maps to
+<tt>CPAttentionBackendKind.FLASHINFER</tt>. <tt>layers/cp/base.py:83</tt> maps <tt>"trtllm_mha"</tt> to
+<tt>CPAttentionBackendKind.TRTLLM_MHA</tt>, a different member.</li>
+<li>Every construction site of <tt>TRTLLMHAAttnBackend</tt> requires
+<tt>--attention-backend trtllm_mha</tt> (or the per-mode equivalent):
+<tt>attention_registry.py:417</tt>, <tt>speculative/draft_utils.py:360</tt> and <tt>:540</tt>,
+<tt>speculative/frozen_kv_mtp_worker_v2.py:283</tt>, and <tt>sdsa_backend.py:67</tt>, which raises if the
+full-attention backend is not already a <tt>TRTLLMHAAttnBackend</tt>.</li>
+<li>The parent method's own docstring, <tt>flashinfer_backend.py:664</tt>, states the invariant: "Asked by
+ZigzagCPStrategy.can_apply only when FlashInfer is the prefill backend, so subclasses such as TRTLLM-MHA
+never reach it."</li>
+</ol>
+<p>The other <tt>isinstance</tt> checks involving this file test the child class itself
+(<tt>sdsa_backend.py:67</tt>, <tt>minimax_sparse/bf16_backend.py:456</tt>,
+<tt>models/muse_spark.py:585</tt>, <tt>speculative/eagle_megakernel.py:458</tt> and <tt>:470</tt>), and
+<tt>speculative/dflash_utils.py:246</tt> compares <tt>type(backend).__name__</tt> against a string set.
+None of those depends on the base class.</p>
+
+<h3>4.6 Subclasses of the child</h3>
+<p><tt>python/sglang/srt/layers/attention/sdsa_backend.py:80</tt> defines
+<tt>SdsaAttnBackend(TRTLLMHAAttnBackend)</tt>. Its inherited reads were inventoried the same way:
+<tt>data_type</tt>, <tt>forward_metadata</tt>, <tt>runner_ids</tt>, <tt>workspace_buffer</tt>,
+<tt>kv_layers</tt>, <tt>_get_bmm_scales</tt> and <tt>_kv_write_scales</tt>. All of them survive the change;
+<tt>_kv_write_scales</tt> survives because it was moved into <tt>TRTLLMHAAttnBackend</tt> rather than
+deleted.</p>
+
+<h2>5. Code walkthrough &#8212; after</h2>
+
+<h3>5.1 The declaration</h3>
+<p><tt>python/sglang/srt/layers/attention/trtllm_mha_backend.py:224</tt>:</p>
+<pre>class TRTLLMHAAttnBackend(AttentionBackend):
+    """TRTLLM MHA attention kernel from flashinfer.
+
+    This used to subclass ``FlashInferAttnBackend`` for its ``__init__`` alone:
+    every attention method is overridden here, and the parent's prefill/decode
+    wrappers and indices updaters are never called on this path. The pool
+    plumbing the parent did share is bound directly in ``__init__`` below.
+    """
+
+    # Carried over from FlashInferAttnBackend, which set it for its preallocated
+    # kv_indptr/qo_indptr. This backend keeps no per-seq extend buffer, so the
+    # cap is conservative rather than required; kept so dummy extend batches
+    # (flashinfer_autotune) keep the batch size they have today.
+    extend_dummy_seqs_capped_by_req_pool: bool = True</pre>
+<p>The <tt>extend_dummy_seqs_capped_by_req_pool</tt> comment records why the value is kept even though its
+original justification (preallocated indptr arrays) does not apply here: the goal is parity, not a new
+opinion. Deciding whether this backend actually wants the cap is a question for the owners, not for a
+behaviour-preserving refactor.</p>
+
+<h3>5.2 The constructor</h3>
+<p><tt>python/sglang/srt/layers/attention/trtllm_mha_backend.py:276</tt>:</p>
+<pre>        super().__init__()
+        # SGLANG_FLASHINFER_WORKSPACE_SIZE sizes this backend's own workspace
+        # (allocated further down); the shared FlashInfer workspace is not used.
+        env_var = envs.SGLANG_FLASHINFER_WORKSPACE_SIZE
+        workspace_size_bytes = (
+            env_var.get()
+            if env_var.is_set()
+            else DEFAULT_WORKSPACE_SIZE_MB * 1024 * 1024
+        )
+
+        # Pool plumbing, bound the way every leaf backend binds it (see
+        # FlashAttentionBackend.__init__). kv_indptr_buf / kv_last_page_len_buf /
+        # window_kv_indptr_buf stay in the signature because the draft chain
+        # (TRTLLMHAAttnMultiStepDraftBackend) hands every step backend a row of
+        # its shared buffers; the TRTLLM kernels read the page table this
+        # backend builds on device instead, so nothing here consumes them.
+        self.req_to_token_pool = model_runner.req_to_token_pool
+        self.max_kv_len = self.req_to_token_pool.row_width
+        self.token_to_kv_pool = model_runner.token_to_kv_pool
+        self.runner_ids = model_runner.runner_ids
+        self.kv_cache_quant_method = self.token_to_kv_pool.get_kv_cache_quant_method()
+        self.skip_prefill = skip_prefill
+        assert not (
+            model_runner.sliding_window_size is not None
+            and model_runner.model_config.is_encoder_decoder
+        ), "Sliding window and cross attention are not supported together"</pre>
+<p>Decisions behind this block:</p>
+<ul>
+<li><b>Inlined, not extracted into a helper or mixin.</b> The issue suggests "a thin shared helper/mixin";
+the contribution guide says no new mixins, and this exact block of field binding is already written out in
+18 other backends (<tt>grep -c "self.req_to_token_pool = model_runner.req_to_token_pool"</tt> across
+<tt>layers/attention/</tt> and <tt>hardware_backend/</tt>). Following the house style keeps the diff small
+and leaves the base class surface untouched. The two pieces that are non-trivial &#8212;
+<tt>resolve_window_kv_pool</tt> and <tt>resolve_window_id_space</tt> &#8212; already live as module-level
+helpers in <tt>base_attn_backend.py</tt> and are reused, not copied.</li>
+<li><b>super().__init__() is now first</b>, because there is no longer a parent side effect to read around.
+The <tt>env_var</tt> read keeps its comment, but the comment now says what the value is for instead of what
+it is defending against.</li>
+<li><b>The sliding_window_size / is_encoder_decoder assertion is kept.</b> It was FlashInfer's
+wrapper-dispatch precondition, so it arguably does not apply to a wrapper-free backend &#8212; but it is an
+error a user can hit today, and behaviour-preserving means preserving errors too.</li>
+<li><b>The three buffer parameters stay in the signature.</b>
+<tt>TRTLLMHAAttnMultiStepDraftBackend.__init__</tt> passes them (<tt>trtllm_mha_backend.py:2564</tt>), and
+they document which buffers the draft chain shares. They are no longer stored, because nothing reads them
+back.</li>
+</ul>
+<p><tt>trtllm_mha_backend.py:427</tt>, where the child already resolved the window pool, now also derives
+the flag the parent used to set:</p>
+<pre>        self._swa_kv_pool = resolve_window_kv_pool(model_runner)
+        self.use_sliding_window_kv_pool = self._swa_kv_pool is not None</pre>
+
+<h3>5.3 The one method that moved</h3>
+<p><tt>python/sglang/srt/layers/attention/trtllm_mha_backend.py:1029</tt>:</p>
+<pre>    def _kv_write_scales(self, layer: RadixAttention):
+        """The per-layer K/V scales a KV-cache write takes, or (None, None)
+        when the pool quantizes with a global scale of its own."""
+        if self.kv_cache_quant_method.needs_global_scale():
+            return None, None
+        return layer.k_scale, layer.v_scale</pre>
+<p>It is copied, not moved, because <tt>FlashInferAttnBackend</tt> and
+<tt>BeamSharedContextFlashInferAttnBackend</tt> (<tt>beam_search/shared_context_backend.py:94</tt>) still
+call it. Four lines is inside the contribution guide's "no duplicated blocks longer than five lines" bound,
+and it sits next to the backend's other per-layer scale helpers (<tt>_get_scalar_scale</tt>,
+<tt>_get_bmm_scales</tt>).</p>
+
+<h3>5.4 Dropped attributes</h3>
+<p>Thirty-six instance attributes that <tt>FlashInferAttnBackend.__init__</tt> used to set on every
+<tt>TRTLLMHAAttnBackend</tt> are now absent. The evidence for each is the same two-part check:</p>
+<pre># 1. not referenced anywhere in the TRT-LLM MHA path
+grep -n "\b&lt;ATTR&gt;\b" python/sglang/srt/layers/attention/trtllm_mha_backend.py \
+                     python/sglang/srt/layers/attention/sdsa_backend.py
+# 2. every reader elsewhere in the tree, classified
+grep -rn "\b&lt;ATTR&gt;\b" --include=*.py python/ test/ \
+  | grep -v "layers/attention/flashinfer_backend.py"</pre>
+<table border="1">
+<tr><th>Dropped attribute</th><th>Was set at (flashinfer_backend.py)</th><th>Readers outside flashinfer_backend.py</th></tr>
+<tr><td>prefill_wrappers_ragged</td><td>575</td><td>dense/test_flashinfer.py:99, test_flashinfer_window_verify.py:190, test_fused_draft_window_metadata.py:365 &#8212; all on a FlashInfer backend or its updater</td></tr>
+<tr><td>prefill_wrappers_paged</td><td>576</td><td>minicpm/attention_adapter.py:189 (self.flashinfer_backend)</td></tr>
+<tr><td>prefill_wrappers_verify</td><td>577</td><td>none</td></tr>
+<tr><td>decode_wrappers</td><td>578</td><td>minicpm/attention_adapter.py:219 (self.flashinfer_backend)</td></tr>
+<tr><td>dllm_graph_ragged_wrappers</td><td>620, 629</td><td>test_attention_graph_metadata_reuse.py:38, 74 (FlashInfer backend)</td></tr>
+<tr><td>indices_updater_prefill</td><td>637</td><td>aiter_backend.py, flashinfer_mla_backend.py &#8212; each defines its own</td></tr>
+<tr><td>indices_updater_decode</td><td>649</td><td>flashinfer_mla_backend.py &#8212; defines its own</td></tr>
+<tr><td>dllm_graph_indices_updater_prefill</td><td>640, 642</td><td>none</td></tr>
+<tr><td>full_cg_prefill_wrappers</td><td>660</td><td>none</td></tr>
+<tr><td>kv_indptr</td><td>518, 529, 532</td><td>only backends that define their own (aiter_backend.py:962, minicpm/attention_adapter.py:108, flashinfer_mla_backend.py:906, sail/attention/flashmla_backend.py:224) and FlashInferMultiStepDraftBackend's own [steps, max_bs+1] buffer</td></tr>
+<tr><td>kv_last_page_len</td><td>535, 541</td><td>same as kv_indptr</td></tr>
+<tr><td>qo_indptr</td><td>544</td><td>same as kv_indptr</td></tr>
+<tr><td>num_wrappers</td><td>453, 456, 459</td><td>test_flashinfer_window_verify.py:64, test_attention_graph_metadata_reuse.py:40 (FlashInfer backend)</td></tr>
+<tr><td>dispatch_reason</td><td>454, 457, 460</td><td>test_flashinfer_window_verify.py:65, 128 (FlashInfer backend)</td></tr>
+<tr><td>prefill_cuda_graph_metadata</td><td>655</td><td>flashinfer_mla_backend.py:344 &#8212; defines its own</td></tr>
+<tr><td>draft_extend_cuda_graph_metadata</td><td>656</td><td>test_attention_graph_metadata_reuse.py:39 (FlashInfer backend)</td></tr>
+<tr><td>prefill_backend</td><td>374</td><td>hybrid_attn_backend.py and dots_hybrid_backend.py use the name for a nested backend object, guarded by isinstance(..., HybridAttnBackend); bailing_moe_v3.py:2228 walks it with getattr (see section 7)</td></tr>
+<tr><td>decode_backend</td><td>375</td><td>same as prefill_backend</td></tr>
+<tr><td>_model_config</td><td>496</td><td>read only by prefill_cp_unsupported_reason, which is unreachable here</td></tr>
+<tr><td>_swa_space</td><td>383</td><td>read only by the two indices updaters</td></tr>
+<tr><td>enable_mis</td><td>387</td><td>linear/gdn_backend.py:740 sets its own; --enable-mis asserts both backends are flashinfer (arg_groups/attention_hook.py:702)</td></tr>
+<tr><td>enable_deterministic</td><td>477</td><td>triton_backend*.py set their own; trtllm_mha is not in DETERMINISTIC_ATTENTION_BACKEND_CHOICES (arg_groups/choices.py:178)</td></tr>
+<tr><td>is_multimodal</td><td>446</td><td>aiter_backend.py:850 and the test kits set their own</td></tr>
+<tr><td>dllm_config, is_dllm_model</td><td>390, 391</td><td>dllm/mixin/scheduler.py and npu/attention/ascend_backend.py set their own</td></tr>
+<tr><td>use_paged</td><td>494</td><td>test_attention_graph_metadata_reuse.py:44, 75 (FlashInfer backend)</td></tr>
+<tr><td>decode_use_tensor_cores</td><td>436, 484</td><td>none</td></tr>
+<tr><td>flashinfer_kv_cache_dtype</td><td>426</td><td>the two indices updaters only</td></tr>
+<tr><td>prefill_uses_dequant_workspace</td><td>408</td><td>test_flashinfer_window_verify.py:66 (FlashInfer backend)</td></tr>
+<tr><td>decode_uses_dequant_workspace</td><td>413</td><td>none</td></tr>
+<tr><td>dq_page_table, dq_paged_kernel_lens, cpu_req_pool_indices</td><td>422, 423, 424</td><td>FlashInfer's dequant-workspace extend path only</td></tr>
+<tr><td>prefill_split_tile_size, decode_split_tile_size, disable_cuda_graph_kv_split</td><td>480&#8211;491</td><td>none (deterministic-inference only, excluded above)</td></tr>
+</table>
+<p>Also no longer executed from this path: the <tt>get_buffer("flashinfer_workspace", ...)</tt> allocation
+(<tt>flashinfer_backend.py:500</tt>) and the two <tt>envs.SGLANG_FLASHINFER_WORKSPACE_SIZE.set(...)</tt>
+mutations (<tt>flashinfer_backend.py:472</tt> and <tt>:492</tt>). Section 7 shows why neither changes what
+any kernel receives.</p>
+
+<h2>6. Flowcharts</h2>
+
+<h3>Figure 1 &#8212; class hierarchy, before and after</h3>
+<table border="1" width="100%">
+<tr>
+  <td width="50%"><b>Before</b></td>
+  <td width="50%"><b>After</b></td>
+</tr>
+<tr>
+  <td>
+    <table border="1" width="100%">
+      <tr><td class="box">AttentionBackend (ABC)<br><i>forward dispatch, capability flags</i></td></tr>
+      <tr><td class="arrow">&#8595;</td></tr>
+      <tr><td class="drop">FlashInferAttnBackend<br><i>wrappers + indices updaters,<br>extend_dummy_seqs_capped_by_req_pool = True</i></td></tr>
+      <tr><td class="arrow">&#8595;</td></tr>
+      <tr><td class="box">TRTLLMHAAttnBackend<br><i>overrides every attention method</i></td></tr>
+      <tr><td class="arrow">&#8595;</td></tr>
+      <tr><td class="box">SdsaAttnBackend</td></tr>
+    </table>
+    <p class="caption">Separately: FlashInferMultiStepDraftBackend &#8594;
+    TRTLLMHAAttnMultiStepDraftBackend.</p>
+  </td>
+  <td>
+    <table border="1" width="100%">
+      <tr><td class="box" colspan="2">AttentionBackend (ABC)<br><i>forward dispatch, capability flags</i></td></tr>
+      <tr><td class="arrow">&#8595;</td><td class="arrow">&#8595;</td></tr>
+      <tr><td class="box">FlashInferAttnBackend<br><i>unchanged</i></td>
+          <td class="kept">TRTLLMHAAttnBackend<br><i>binds its own pool plumbing,<br>restates extend_dummy_...,<br>owns _kv_write_scales</i></td></tr>
+      <tr><td></td><td class="arrow">&#8595;</td></tr>
+      <tr><td></td><td class="box">SdsaAttnBackend</td></tr>
+    </table>
+    <p class="caption">The draft chain is unchanged in this branch.</p>
+  </td>
+</tr>
+</table>
+<p class="caption"><b>Caption.</b> The inheritance edge FlashInferAttnBackend &#8594; TRTLLMHAAttnBackend is
+replaced by AttentionBackend &#8594; TRTLLMHAAttnBackend. Red = the parent whose constructor was being
+borrowed; green = the re-parented class.</p>
+<p><b>Reading it:</b> TRTLLMHAAttnBackend and FlashInferAttnBackend become siblings under
+AttentionBackend, so both still answer <tt>isinstance(x, AttentionBackend)</tt>, both still get
+<tt>forward</tt>, <tt>kv_layers</tt> and the capability flag defaults, and neither can be mistaken for the
+other. SdsaAttnBackend and TRTLLMHAAttnMultiStepDraftBackend keep their own parents; the draft wrapper is
+deliberately left on FlashInferMultiStepDraftBackend in this branch (section 7).</p>
+<p>Mermaid source, so the diagram is reproducible:</p>
+<pre>flowchart TB
+    subgraph before["Before"]
+        AB1["AttentionBackend (ABC)"] --&gt; FI1["FlashInferAttnBackend"]
+        FI1 --&gt; TR1["TRTLLMHAAttnBackend"] --&gt; SD1["SdsaAttnBackend"]
+        FD1["FlashInferMultiStepDraftBackend"] --&gt; DR1["TRTLLMHAAttnMultiStepDraftBackend"]
+    end
+    subgraph after["After"]
+        AB2["AttentionBackend (ABC)"] --&gt; FI2["FlashInferAttnBackend"]
+        AB2 --&gt; TR2["TRTLLMHAAttnBackend"] --&gt; SD2["SdsaAttnBackend"]
+        FD2["FlashInferMultiStepDraftBackend"] --&gt; DR2["TRTLLMHAAttnMultiStepDraftBackend"]
+    end</pre>
+
+<h3>Figure 2 &#8212; the __init__ call chain: allocated then discarded</h3>
+<table border="1" width="100%">
+<tr><td class="box" width="40%">TRTLLMHAAttnBackend.__init__ (before)</td><td width="60%"></td></tr>
+<tr><td class="arrow">&#8595;</td><td></td></tr>
+<tr><td class="box">read SGLANG_FLASHINFER_WORKSPACE_SIZE<br><i>before super(), to dodge the parent</i></td><td></td></tr>
+<tr><td class="arrow">&#8595;</td><td></td></tr>
+<tr><td class="drop">super().__init__() = FlashInferAttnBackend.__init__</td><td class="arrow">&#8594; what it did:</td></tr>
+<tr><td></td><td class="kept"><b>KEPT:</b> req_to_token_pool, max_kv_len, token_to_kv_pool, runner_ids, kv_cache_quant_method, skip_prefill, use_sliding_window_kv_pool</td></tr>
+<tr><td></td><td class="drop"><b>DISCARDED:</b> set SGLANG_FLASHINFER_WORKSPACE_SIZE (Qwen / deterministic)</td></tr>
+<tr><td></td><td class="drop"><b>DISCARDED:</b> get_buffer("flashinfer_workspace")</td></tr>
+<tr><td></td><td class="drop"><b>DISCARDED:</b> 3 prefill wrapper sets + 1 decode wrapper set</td></tr>
+<tr><td></td><td class="drop"><b>DISCARDED:</b> FlashInferIndicesUpdaterPrefill / FlashInferIndicesUpdaterDecode</td></tr>
+<tr><td></td><td class="drop"><b>DISCARDED:</b> kv_indptr / kv_last_page_len / qo_indptr</td></tr>
+<tr><td></td><td class="drop"><b>DISCARDED:</b> num_wrappers, dispatch_reason, prefill_backend, enable_mis, is_multimodal, dllm_config, ... (36 attributes in all)</td></tr>
+<tr><td class="arrow">&#8595;</td><td></td></tr>
+<tr><td class="box">child body: page_size, device, data_type, _swa_kv_pool, max_num_pages, prims-TS, ...</td><td></td></tr>
+<tr><td class="arrow">&#8595;</td><td></td></tr>
+<tr><td class="kept">self.workspace_buffer = get_buffer("trtllm_mha_zero_workspace")<br><i>overwrites the parent's workspace_buffer reference</i></td><td></td></tr>
+</table>
+<table border="1" width="100%">
+<tr><td class="box" width="25%">__init__ (after)</td><td class="arrow" width="5%">&#8594;</td>
+    <td class="box" width="20%">super().__init__()<br><i>AttentionBackend, no-op</i></td><td class="arrow" width="5%">&#8594;</td>
+    <td class="kept" width="25%">bind the 7 kept attributes + the sliding-window assert, then the unchanged child body</td><td class="arrow" width="5%">&#8594;</td>
+    <td class="kept" width="15%">get_buffer("trtllm_mha_zero_workspace")<br><i>the only workspace allocated</i></td></tr>
+</table>
+<p class="caption"><b>Caption.</b> The constructor chain before (top) and after (bottom). Everything
+labelled DISCARDED was built by the parent and never read again on this path.</p>
+<p><b>Reading it:</b> before, the parent allocated or looked up <tt>flashinfer_workspace</tt>, handed it to
+four wrapper objects, and the child then pointed <tt>self.workspace_buffer</tt> at a different,
+zero-initialised buffer. The wrappers kept the old reference, but nothing ever planned or ran them. After,
+there is one workspace lookup and one owner.</p>
+<p>Mermaid source:</p>
+<pre>flowchart TB
+    A["TRTLLMHAAttnBackend.__init__"] --&gt; B["read SGLANG_FLASHINFER_WORKSPACE_SIZE"]
+    B --&gt; C["super().__init__ = FlashInferAttnBackend.__init__"]
+    C --&gt; D1["bind pools / quant method / skip_prefill  KEPT"]
+    C --&gt; D2["set SGLANG_FLASHINFER_WORKSPACE_SIZE  DISCARDED"]
+    C --&gt; D3["get_buffer('flashinfer_workspace')  DISCARDED"]
+    C --&gt; D4["3 prefill + 1 decode wrapper sets  DISCARDED"]
+    C --&gt; D5["FlashInferIndicesUpdaterPrefill / Decode  DISCARDED"]
+    C --&gt; D6["kv_indptr / kv_last_page_len / qo_indptr  DISCARDED"]
+    C --&gt; D7["36 FlashInfer-only attributes  DISCARDED"]
+    D1 --&gt; E["child body"]
+    E --&gt; F["workspace_buffer = get_buffer('trtllm_mha_zero_workspace')"]
+    D3 -. "allocated, then the reference is overwritten" .-&gt; F
+    G["__init__ (after)"] --&gt; H["super().__init__() -&gt; no-op"]
+    H --&gt; I["read SGLANG_FLASHINFER_WORKSPACE_SIZE"]
+    I --&gt; J["bind the 7 kept attributes + the assert"]
+    J --&gt; K["child body, unchanged"]
+    K --&gt; L["workspace_buffer = get_buffer('trtllm_mha_zero_workspace')"]</pre>
+
+<h3>Figure 3 &#8212; control flow of one decode step (unchanged)</h3>
+<table border="1" width="100%">
+<tr>
+  <td class="box">Scheduler batch</td><td class="arrow">&#8594;</td>
+  <td class="box">init_forward_metadata_out_graph (child)<br><i>_fill_page_table_device builds the page table on device</i></td><td class="arrow">&#8594;</td>
+  <td class="box">init_forward_metadata_in_graph (child)</td>
+</tr>
+<tr><td colspan="5" class="arrow">&#8595;</td></tr>
+<tr>
+  <td class="box">RadixAttention.forward</td><td class="arrow">&#8594;</td>
+  <td class="box">AttentionBackend.forward<br><i>base dispatch</i></td><td class="arrow">&#8594;</td>
+  <td class="kept">TRTLLMHAAttnBackend.forward_decode</td>
+</tr>
+<tr><td colspan="5" class="arrow">&#8595;</td></tr>
+<tr>
+  <td class="box" colspan="2">_kv_write_scales &#8594; KV cache write</td><td class="arrow">+</td>
+  <td class="box" colspan="2">flashinfer.decode.trtllm_batch_decode_with_kv_cache<br><i>page table + trtllm_mha_zero_workspace</i></td>
+</tr>
+</table>
+<p class="caption"><b>Caption.</b> The runtime path this refactor must not change.</p>
+<p><b>Reading it:</b> no step in the decode path ever entered FlashInferAttnBackend. The dispatch at
+<tt>AttentionBackend.forward</tt> comes from the base class, the metadata hooks are the child's own
+overrides, and the kernel call takes the page table and the child's zero-initialised workspace. The only
+parent-defined function the path touched was <tt>_kv_write_scales</tt>, which now lives on the child.</p>
+<p>Mermaid source:</p>
+<pre>flowchart LR
+    S["Scheduler batch"] --&gt; M["init_forward_metadata_out_graph (child)"]
+    M --&gt; P["_fill_page_table_device"]
+    P --&gt; N["init_forward_metadata_in_graph (child)"]
+    N --&gt; R["RadixAttention.forward"]
+    R --&gt; FW["AttentionBackend.forward (base dispatch)"]
+    FW --&gt; FD["TRTLLMHAAttnBackend.forward_decode"]
+    FD --&gt; KV["_kv_write_scales -&gt; KV cache write"]
+    FD --&gt; K["trtllm_batch_decode_with_kv_cache"]</pre>
+
+<h2>7. Behavioural contract</h2>
+<p><b>What callers may rely on, unchanged:</b></p>
+<ul>
+<li><tt>isinstance(backend, AttentionBackend)</tt> and everything the base class provides:
+<tt>forward</tt> dispatch, the <tt>kv_layers</tt> property, <tt>shared_read_ends</tt>,
+<tt>needs_cpu_seq_lens = False</tt>, <tt>supports_ragged_verify_graph = True</tt>,
+<tt>extend_dummy_seqs_capped_by_req_pool = True</tt>.</li>
+<li>Every attribute listed in the provenance table (section 4.4), with the same value, the same object
+identity where it was a reference, and the same type.</li>
+<li><tt>self.workspace_buffer</tt> is still <tt>get_buffer("trtllm_mha_zero_workspace", ...)</tt>, and
+<tt>self.fmha_v2_workspace_buffer</tt> is still that buffer offset past the XQA semaphore region. No kernel
+receives a different buffer.</li>
+<li>The public constructor signature, including <tt>kv_indptr_buf</tt>, <tt>kv_last_page_len_buf</tt> and
+<tt>window_kv_indptr_buf</tt>.</li>
+<li><tt>type(backend).__name__ == "TRTLLMHAAttnBackend"</tt>, which
+<tt>speculative/dflash_utils.py:246</tt> relies on.</li>
+<li><tt>SdsaAttnBackend</tt> and <tt>TRTLLMHAAttnMultiStepDraftBackend</tt> behave as before.</li>
+</ul>
+<p><b>What callers may no longer rely on:</b></p>
+<ul>
+<li><tt>isinstance(trtllm_mha_backend, FlashInferAttnBackend)</tt> is now False. No in-tree caller does
+this (section 4.5). An out-of-tree backend or plugin that does will see the change.</li>
+<li>The 36 attributes in section 5.4 are gone. The one with a plausible duck-typing reader is
+<tt>prefill_backend</tt>: <tt>bailing_moe_v3.py:2228</tt> does
+<tt>backend = getattr(backend, "prefill_backend", backend)</tt> and then
+<tt>getattr(backend, "fa_impl_ver", None) != 3</tt>. Before, that walked onto the string "fa2", whose
+<tt>fa_impl_ver</tt> is None; after, it stays on the backend, whose <tt>fa_impl_ver</tt> is also None. The
+computed value is identical. (That this check accidentally worked on a string is itself worth reporting to
+the owners.)</li>
+<li>The 12 unreachable FlashInfer methods in section 4.4 are no longer in the MRO.</li>
+</ul>
+<p><b>Deliberately left unchanged:</b></p>
+<ul>
+<li><tt>TRTLLMHAAttnMultiStepDraftBackend(FlashInferMultiStepDraftBackend)</tt>. The issue asks for "the
+same review", and the review finds the same problem, worse:
+<tt>FlashInferMultiStepDraftBackend.__init__</tt> (<tt>flashinfer_backend.py:2784</tt>) constructs
+<tt>speculative_num_steps - 1</tt> complete <tt>FlashInferAttnBackend</tt> objects, each with its own
+wrappers and updaters, and the child then replaces every one of them
+(<tt>trtllm_mha_backend.py:2561</tt>). Fixing that means reimplementing the parent's whole
+<tt>__init__</tt>, and it also interacts with how <tt>test_fused_draft_window_metadata.py:248</tt> stubs
+the step backends. It is a separate, larger change and is out of scope here.</li>
+<li><tt>TRTLLMMLABackend(FlashInferMLAAttnBackend)</tt> in
+<tt>python/sglang/srt/layers/attention/trtllm_mla_backend.py:210</tt>, the sibling TRT-LLM backend.
+<b>The same argument applies to it</b>: it overrides the attention methods, re-sets <tt>page_size</tt>,
+<tt>data_type</tt> and <tt>req_to_token</tt> after <tt>super().__init__()</tt>, and replaces
+<tt>self.workspace_buffer</tt> with <tt>get_buffer("trtllm_mla_zero_workspace", ...)</tt>
+(<tt>trtllm_mla_backend.py:272-292</tt>) exactly as the MHA backend did. It is <b>not</b> touched in this
+branch: it has its own inventory to do (its parent is <tt>FlashInferMLAAttnBackend</tt>, not
+<tt>FlashInferAttnBackend</tt>, with a different attribute set), and bundling two backend re-parentings
+into one diff would make the hardware validation for each impossible to attribute.</li>
+<li><tt>FlashInferAttnBackend</tt> itself, apart from widening one type annotation
+(<tt>flashinfer_backend.py:2783</tt>) that the subclass now violates.</li>
+</ul>
+
+<h2>8. Testing and verification</h2>
+
+<h3>What was run</h3>
+<ul>
+<li><tt>/workshop/tools/run-precommit.sh</tt> over all changed files: clean (isort, ruff, ruff-format,
+codespell, check-registered-tests, check-test-constructor-bypass, check-indirect-imports and the rest).</li>
+<li><tt>python3.13 -m compileall</tt> on both changed modules: clean.</li>
+<li>An AST audit, re-run after the edit, proving that every <tt>self.&lt;attr&gt;</tt> read in
+<tt>TRTLLMHAAttnBackend</tt> and in <tt>SdsaAttnBackend</tt> resolves to something the class, the base class
+or the new <tt>__init__</tt> defines. Zero unresolved reads.</li>
+<li>An AST diff of the instance attributes set by (child <tt>__init__</tt> + parent <tt>__init__</tt>)
+before versus (child <tt>__init__</tt>) after: 36 removed, 0 added, 7 relocated from parent to child, class
+attributes unchanged.</li>
+<li>An AST extraction of every <tt>model_runner.&lt;attr&gt;</tt> the new <tt>__init__</tt> reads, checked to
+be a subset of what the old child plus parent read: no new runner field is required.</li>
+<li>Repo-wide greps for each dropped attribute, each inherited method and each <tt>isinstance</tt> against
+the parent, classified in sections 4.5 and 5.4.</li>
+</ul>
+
+<h3>What was not run, and why</h3>
+<p>The sandbox has <b>no GPU</b>, <tt>sglang</tt> is not installed and cannot be installed (2 CPUs, ~7 GB
+RAM), and the default interpreter is Python 3.9 while the repo needs 3.11+. <b>No test in this repository
+was executed.</b> Nothing below is a measurement.</p>
+
+<h3>Tests added</h3>
+<p><tt>test/registered/unit/layers/attention/test_trtllm_mha_paged_kv.py</tt> already constructs a
+<tt>TRTLLMHAAttnBackend</tt> on CPU under <tt>register_cpu_ci</tt>, so a real structural test is placeable
+per <tt>test/registered/unit/README.md</tt>. A new class <tt>TestTRTLLMHAAttnBackendConstruction</tt> was
+added to that file, next to the fixture it reuses:</p>
+<ul>
+<li><tt>test_backend_is_a_plain_attention_backend</tt> &#8212; asserts
+<tt>issubclass(TRTLLMHAAttnBackend, AttentionBackend)</tt> and
+<tt>not issubclass(TRTLLMHAAttnBackend, FlashInferAttnBackend)</tt>.</li>
+<li><tt>test_construction_binds_the_pool_plumbing_other_code_reads</tt> &#8212; constructs the backend and
+asserts object identity or value for every attribute in the provenance table: req_to_token_pool,
+token_to_kv_pool, runner_ids, req_to_token, max_kv_len, kv_cache_quant_method, skip_prefill,
+use_sliding_window_kv_pool, _swa_kv_pool, page_size, max_num_pages, device, data_type, q_data_type,
+forward_metadata, decode_cuda_graph_metadata, extend_dummy_seqs_capped_by_req_pool,
+needs_cpu_seq_lens.</li>
+<li><tt>test_skip_prefill_is_recorded_for_draft_step_backends</tt> &#8212; the draft chain's
+<tt>skip_prefill=True</tt> path.</li>
+<li><tt>test_no_flashinfer_wrappers_or_updaters_are_built</tt> &#8212; asserts all 36 dropped names are
+absent, so re-adding the base class fails the test with a message naming them.</li>
+<li><tt>test_only_the_zero_init_trtllm_workspace_is_requested</tt> &#8212; records every <tt>get_buffer</tt>
+name the constructor asks for and asserts <tt>trtllm_mha_zero_workspace</tt> is among them and
+<tt>flashinfer_workspace</tt> is not.</li>
+<li><tt>test_kv_write_scales_follow_the_pool_quantization</tt> &#8212; the relocated method, both
+branches.</li>
+</ul>
+
+<h3>Tests changed</h3>
+<p>Two registered tests monkeypatched <tt>trtllm_mha_backend.FlashInferAttnBackend.__init__</tt> with a
+four-line stand-in. That patch is now dead, so both were converted to supply the same state through the
+fake model runner instead, which is what production does:
+<tt>test/registered/attention/test_trtllm_mha_graph_metadata.py</tt> (the <tt>make_xqa_backend</tt>
+fixture) and <tt>test/registered/unit/layers/attention/test_trtllm_mha_paged_kv.py</tt> (the
+<tt>_construct_backend</tt> helper, plus a <tt>_plain_kv_pool</tt> stub and an optional
+<tt>buffer_names</tt> capture).</p>
+
+<h3>What a reviewer with hardware must run</h3>
+<p>The CPU unit tier, which now carries the structural test:</p>
+<pre>python3 -m pytest test/registered/unit/layers/attention/test_trtllm_mha_paged_kv.py -v</pre>
+<p>The GPU correctness tiers for this backend. <tt>trtllm_mha</tt> needs SM90, SM100 or SM120, so these must
+run on an H100/H200 (XQA + fmha_v2 path) and a B200 (trtllm-gen path):</p>
+<pre>python3 -m pytest test/registered/attention/unittests/dense/test_trtllm_mha.py -v
+python3 -m pytest test/registered/attention/test_trtllm_mha_graph_metadata.py -v
+python3 -m pytest test/registered/attention/test_trtllm_mha_encoder_only.py -v
+python3 -m pytest test/registered/unit/layers/attention/test_trtllm_mha_unified_window.py -v
+python3 -m pytest test/registered/unit/layers/attention/test_fused_draft_window_metadata.py -v
+python3 -m pytest test/registered/unit/models/test_nemotron_shortcut_backends.py -v
+python3 -m pytest test/registered/unit/kernel_plugins/nvidia/test_eagle_binding.py -v</pre>
+<p>On the pull request, the same thing through the contribution guide's rerun mechanism &#8212; one comment,
+which dispatches the extra tiers the base PR run does not cover:</p>
+<pre>/rerun-test test/registered/attention/unittests/dense/test_trtllm_mha.py test/registered/attention/test_trtllm_mha_graph_metadata.py test/registered/unit/layers/attention/test_trtllm_mha_paged_kv.py test/registered/unit/layers/attention/test_trtllm_mha_unified_window.py test/registered/unit/layers/attention/test_fused_draft_window_metadata.py test/registered/unit/models/test_nemotron_shortcut_backends.py</pre>
+<p>Beyond the unit tiers, an end-to-end serving check is what actually proves parity, because the refactor
+changes what is allocated at startup:</p>
+<pre># Same greedy output before and after, target + EAGLE draft, on SM100.
+python3 -m sglang.launch_server --model-path &lt;a dense GQA model&gt; \
+    --attention-backend trtllm_mha --page-size 64 --disable-radix-cache</pre>
+<p>Compare deterministic greedy token ids and logprobs against the same command on the base commit, in
+prefill and in decode, per the <tt>code-cleanup</tt> skill's "model refactor" evidence bar. Also compare
+startup GPU memory: the shared <tt>flashinfer_workspace</tt> buffer
+(<tt>SGLANG_FLASHINFER_WORKSPACE_SIZE</tt>, default 384 MiB at
+<tt>python/sglang/srt/environ.py:1526</tt>) and the FlashInfer wrapper objects are no longer allocated on a
+trtllm_mha-only run. <b>TODO: measure the saving on an H100 and a B200 before quoting a number.</b></p>
+
+<h2>9. Risk, blast radius and rollback</h2>
+
+<h3>Blast radius</h3>
+<p>Only runs that build a <tt>TRTLLMHAAttnBackend</tt>: <tt>--attention-backend trtllm_mha</tt>,
+<tt>--prefill-attention-backend trtllm_mha</tt>, <tt>--decode-attention-backend trtllm_mha</tt>,
+<tt>--speculative-draft-attention-backend trtllm_mha</tt>, the Nemotron Shortcut SDSA path, MiniMax
+sparse's dense backend and the Muse-Spark fused KV store. Hardware: SM90 and SM120 (XQA decode, fmha_v2
+prefill) and SM100 (trtllm-gen). No other backend, model or platform is touched. MLA models are rejected by
+the registry (<tt>attention_registry.py:419</tt>), so nothing MLA is in range.</p>
+
+<h3>Residual risks</h3>
+<ol>
+<li><b>No hardware run.</b> The strongest evidence here is static. Numerical parity is argued from "no
+kernel input changed", not demonstrated.</li>
+<li><b>Out-of-tree isinstance.</b> A plugin or fork that tests
+<tt>isinstance(backend, FlashInferAttnBackend)</tt> and expects a trtllm_mha backend to pass will break. In
+tree there is none.</li>
+<li><b>Startup allocation order changed.</b> The shared <tt>flashinfer_workspace</tt> buffer is no longer
+allocated by this path. KV cache sizing is unaffected, because <tt>alloc_memory_pool()</tt> runs before
+<tt>init_attention_backends()</tt> (<tt>managers/tp_worker.py:460</tt>,
+<tt>managers/scheduler.py:1294</tt>), so <tt>max_total_num_tokens</tt> is already fixed when backends are
+built. The effect is strictly less memory held, but allocator fragmentation at a different point in startup
+is a real, if small, unknown.</li>
+<li><b>self.workspace_size on the second and later instances.</b> Today, the first TRT-LLM backend's
+<tt>super().__init__()</tt> can raise <tt>SGLANG_FLASHINFER_WORKSPACE_SIZE</tt> (to 2048 MiB under
+deterministic inference), and later instances then read the raised value into
+<tt>self.workspace_size</tt>. After the change they all read the same value. The actual buffer is unchanged
+in every ordering, because <tt>get_buffer("trtllm_mha_zero_workspace", ...)</tt> is memoised by name and
+only the first caller's factory runs &#8212; and the first caller's value is unchanged, since the child
+always read the environment variable before <tt>super()</tt>. The deterministic branch is unreachable
+anyway: <tt>trtllm_mha</tt> is not in <tt>DETERMINISTIC_ATTENTION_BACKEND_CHOICES</tt>
+(<tt>arg_groups/choices.py:178</tt>), and <tt>arg_groups/overrides.py:1490</tt> rejects anything outside
+that list. The Qwen branch sets 512 MiB, which equals <tt>DEFAULT_WORKSPACE_SIZE_MB</tt>, so it was already
+a no-op for this backend.</li>
+<li><b>extend_dummy_seqs_capped_by_req_pool is kept at a value whose stated reason does not apply.</b>
+Parity was chosen over correctness-of-rationale. Whether this backend wants the cap is a question for the
+owners.</li>
+</ol>
+
+<h3>Rollback</h3>
+<p>Single-commit revert. The change is three edits to <tt>trtllm_mha_backend.py</tt> (base class,
+<tt>__init__</tt> prologue, one copied method), one annotation in <tt>flashinfer_backend.py</tt>, and two
+test updates. Reverting restores the inheritance and the 36 attributes with it.</p>
+
+<h2>10. References</h2>
+<ul>
+<li>Upstream issue: https://github.com/sgl-project/sglang/issues/28808</li>
+<li>Earlier partial attempt, closed unmerged: https://github.com/sgl-project/sglang/pull/44102</li>
+<li>python/sglang/srt/layers/attention/trtllm_mha_backend.py &#8212; the backend</li>
+<li>python/sglang/srt/layers/attention/flashinfer_backend.py &#8212; the former parent</li>
+<li>python/sglang/srt/layers/attention/base_attn_backend.py &#8212; the new parent</li>
+<li>python/sglang/srt/layers/attention/sdsa_backend.py &#8212; the one subclass</li>
+<li>python/sglang/srt/layers/attention/trtllm_mla_backend.py &#8212; the sibling that has the same problem
+and is not touched here</li>
+<li>python/sglang/srt/layers/cp/zigzag.py &#8212; the only isinstance against the former parent</li>
+<li>test/registered/unit/README.md &#8212; unit-test placement rules</li>
+<li>docs/docs/developer_guide/contribution_guide.mdx &#8212; code style, PR title format, /rerun-test</li>
+<li>Repo skills applied: .agents/skills/code-cleanup/ (evidence bar for a behaviour-preserving refactor:
+whole-repo reader search including strings, preserve errors and defaults, "kept on purpose" and "for the
+owners" sections), .agents/skills/mechanical-refactor-verify/ (the property is machine-checkable, not
+eyeballed &#8212; here the AST attribute diff and the structural test play the part of the reproduction
+proof, because this change is a prepare/postpare reshape rather than a pure relocation, so the
+byte-for-byte reproducer does not apply), .agents/skills/write-sglang-test/ and
+test/registered/unit/README.md for test placement.</li>
+</ul>
+
+</div></body>
+</html>
