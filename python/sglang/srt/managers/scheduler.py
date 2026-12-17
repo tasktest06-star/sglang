@@ -74,13 +74,11 @@ if TYPE_CHECKING:
     from torch.cuda import Stream as CudaStream
 
     from sglang.srt.model_executor.model_runner import ModelRunner
-
-try:
-    from sglang.kernels.ops.mamba.triton_ops import (
-        initialize_mamba_selective_state_update_backend,
+    from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
+        UocrSchedulerRuntime,
     )
-except ImportError:
-    initialize_mamba_selective_state_update_backend = None
+    from sglang.srt.rust_server.server import RustServer
+
 import traceback
 
 from sglang.srt.beam_search.batch_tail import is_beam_only_batch
@@ -108,9 +106,6 @@ from sglang.srt.disaggregation.decode import (
     DecodePreallocQueue,
     DecodeTransferQueue,
     SchedulerDisaggregationDecodeMixin,
-)
-from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
-    DecodeKVCacheOffloadManager,
 )
 from sglang.srt.disaggregation.encoder.receiver import create_mm_receiver
 from sglang.srt.disaggregation.kv_events import uses_dynamo_format
@@ -155,7 +150,6 @@ from sglang.srt.layers.quantization.fp4_utils import initialize_fp4_gemm_config
 from sglang.srt.layers.quantization.fp8_utils import initialize_fp8_gemm_config
 from sglang.srt.layers.quantization.unquant import initialize_bf16_gemm_config
 from sglang.srt.lora.lora_drainer import LoRADrainer
-from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
 from sglang.srt.managers.decode_rows import DecodeRows
 from sglang.srt.managers.deferred_output import ResponseCompletion
 from sglang.srt.managers.disagg_service import maybe_create_ascend_config_store
@@ -412,9 +406,6 @@ from sglang.srt.models.unlimited_ocr_v2_support.admission import UocrPrefillAdde
 from sglang.srt.models.unlimited_ocr_v2_support.decode_graph_io import (
     resolve_uocr_decode_graph_io,
 )
-from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
-    UocrSchedulerRuntime,
-)
 from sglang.srt.multimodal.mm_input_validation import resolve_mm_input_validator
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
@@ -439,11 +430,6 @@ from sglang.srt.observability.trace import process_tracing_init, trace_set_threa
 from sglang.srt.parser.reasoning_parser import ReasoningParser
 from sglang.srt.platforms import current_platform
 from sglang.srt.plugins import load_plugins
-from sglang.srt.rust_server.server import (
-    RustServer,
-    claim_sigterm_before_compiles,
-    drain_notify_name,
-)
 from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.server_args import PortArgs, ServerArgs
 from sglang.srt.session.session_controller import SessionController
@@ -565,7 +551,7 @@ class Scheduler(
     kv_shard_widening: int = 1
     # Set by maybe_init_rust_server; a watchdog timeout reads it to dump. A
     # class-level default, so it reads as None before __init__ gets that far.
-    rust_server: Optional[RustServer] = None
+    rust_server: Optional["RustServer"] = None
     # The alignment a truncated prefill chunk is cut to; None leaves it free.
     truncation_align_size: Optional[int] = None
 
@@ -576,7 +562,7 @@ class Scheduler(
     _pending_chunked_abort_reason: Optional[FINISH_ABORT] = None
     kv_checksum_computer: Optional[KvChecksumComputer] = None
     # Unlimited-OCR collaborators; None for every other model.
-    uocr_runtime: Optional[UocrSchedulerRuntime] = None
+    uocr_runtime: Optional["UocrSchedulerRuntime"] = None
     resolve_forward_inputs = staticmethod(resolve_forward_inputs)
     # Class-level defaults so stub schedulers built via __new__ skip the log.
     log_schedule_decisions: bool = False
@@ -1137,8 +1123,15 @@ class Scheduler(
         )
 
     def init_mamba_backend(self) -> None:
-        if initialize_mamba_selective_state_update_backend is not None:
-            initialize_mamba_selective_state_update_backend(self.server_args)
+        # Imported here: the Triton mamba kernels are one of the slowest module
+        # trees to load, and only a hybrid model ever dispatches to them.
+        try:
+            from sglang.kernels.ops.mamba.triton_ops import (
+                initialize_mamba_selective_state_update_backend,
+            )
+        except ImportError:
+            return
+        initialize_mamba_selective_state_update_backend(self.server_args)
 
     def init_moe_gemm_config(self):
         # Use the language config already normalized by ModelConfig. Multimodal
@@ -2983,6 +2976,8 @@ class Scheduler(
 
     def init_lora_overlap_loader(self) -> None:
         if self.enable_lora_overlap_loading:
+            from sglang.srt.lora.lora_overlap_loader import LoRAOverlapLoader
+
             self.lora_overlap_loader = LoRAOverlapLoader(
                 self.tp_worker.model_runner.lora_manager
             )
@@ -3051,6 +3046,8 @@ class Scheduler(
             self.rust_server = None
             return
 
+        from sglang.srt.rust_server.server import drain_notify_name
+
         rust_server = self.get_rust_server_class().launch(
             self, frontend_cpu_share=frontend_cpu_share
         )
@@ -3103,7 +3100,9 @@ class Scheduler(
     def get_prefill_adder_class(self) -> type[PrefillAdder]:
         return UocrPrefillAdder if self.uocr_runtime is not None else PrefillAdder
 
-    def get_rust_server_class(self) -> type[RustServer]:
+    def get_rust_server_class(self) -> type["RustServer"]:
+        from sglang.srt.rust_server.server import RustServer
+
         return RustServer
 
     def rust_server_tokenizer_path(self) -> str:
@@ -3116,6 +3115,10 @@ class Scheduler(
         """Initialize Unlimited-OCR v2 split-document KV reuse and prefetch."""
         if not is_unlimited_ocr_v2(self.model_config.hf_config):
             return
+        from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
+            UocrSchedulerRuntime,
+        )
+
         runner = self._target_model_runner()
         self.uocr_runtime = UocrSchedulerRuntime(
             tree_cache=self.tree_cache,
@@ -3437,6 +3440,10 @@ class Scheduler(
     def maybe_init_decode_offload_manager(self) -> None:
         self.decode_offload_manager = None
         if decode_offloads_kvcache():
+            from sglang.srt.disaggregation.decode_kvcache_offload_manager import (
+                DecodeKVCacheOffloadManager,
+            )
+
             self.decode_offload_manager = DecodeKVCacheOffloadManager(
                 req_to_token_pool=self.req_to_token_pool,
                 token_to_kv_pool_allocator=self.token_to_kv_pool_allocator,
@@ -8116,6 +8123,8 @@ def configure_scheduler_process(
     """
     kill_itself_when_parent_died()
     if envs.SGLANG_RUST_SERVER.get():
+        from sglang.srt.rust_server.server import claim_sigterm_before_compiles
+
         claim_sigterm_before_compiles()
 
     # Generate the logger prefix
