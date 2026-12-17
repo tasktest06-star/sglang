@@ -186,7 +186,7 @@ from sglang.srt.model_executor.forward_batch_info import (
     get_server_return_hidden_states_mode,
 )
 from sglang.srt.multimodal.media_budget import media_budget
-from sglang.srt.multimodal.mm_utils import has_valid_data
+from sglang.srt.multimodal.mm_utils import has_valid_data, validate_mm_item_limits
 from sglang.srt.multimodal.token_space_mm_process.registry import (
     register_token_space_models,
 )
@@ -2369,17 +2369,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     def _validate_mm_limits(
         self, obj: Union[GenerateReqInput, EmbeddingReqInput]
     ) -> None:
-        if not get_mm().limit_mm_data_per_request:
-            return
+        """Reject a request that carries more media than this server accepts.
 
-        for modality, limit in get_mm().limit_mm_data_per_request.items():
-            data = getattr(obj, f"{modality}_data", None)
-            if data:
-                count = len(data) if isinstance(data, list) else 1
-                if count > limit:
-                    raise ValueError(
-                        f"{modality.capitalize()} count {count} exceeds limit {limit} per request."
-                    )
+        The cap is ``--limit-mm-data-per-request``, else the processor's own
+        ``IMAGE_NUM_LIMITATION`` for images, else unlimited. Too many items is
+        the caller's error, so ``validate_mm_item_limits`` raises
+        ``ValueError``, which the HTTP and OpenAI entrypoints return as a 400
+        rather than a 500.
+        """
+        validate_mm_item_limits(self.mm_processor, obj)
 
     def _validate_for_matryoshka_dim(self, obj: EmbeddingReqInput) -> None:
         """Validate the request for Matryoshka dim if it has the field set."""

@@ -293,6 +293,14 @@ class BaseMultimodalProcessor(MultimodalProcessorMixin, ABC):
     # Set only where the vision tower casts pixel values to the model dtype
     # before any arithmetic; the processor then sends them in that dtype.
     pixel_values_in_model_dtype = False
+    # Images one request may carry. None means unlimited, so every model keeps
+    # the behaviour it has today; a model assigns a number when its own
+    # preprocessing makes a large image batch expensive (a fast image processor
+    # holds roughly 1 GiB of GPU memory per 4K image). An explicit
+    # --limit-mm-data-per-request entry for "image" overrides this value. The
+    # gate that reads it is `mm_utils.validate_mm_item_limits`, called from
+    # `TokenizerManager._validate_mm_limits` before any media is fetched.
+    IMAGE_NUM_LIMITATION: Optional[int] = None
 
     def __init__(
         self, hf_config, server_args, _processor, transport_mode, *args, **kwargs

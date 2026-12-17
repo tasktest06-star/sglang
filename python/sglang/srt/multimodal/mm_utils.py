@@ -33,7 +33,7 @@ import itertools
 import logging
 import math
 import re
-from typing import Callable, Literal, Optional, Sequence
+from typing import Callable, Dict, Literal, Optional, Sequence
 
 import numpy as np
 import torch
@@ -66,6 +66,67 @@ def has_valid_data(data) -> bool:
     if isinstance(data, list):
         return any(has_valid_data(item) for item in flatten_nested_list(data))
     return True
+
+
+def count_valid_data(data) -> int:
+    """Media items one request carries for a modality.
+
+    Counts the same items :func:`has_valid_data` reads as media, so a ``None``
+    placeholder does not count: batch normalization fills the media list of a
+    text-only batch entry with ``None``, and counting those would reject a
+    request that carries no media at all.
+    """
+    if data is None:
+        return 0
+    if isinstance(data, list):
+        return sum(1 for item in flatten_nested_list(data) if item is not None)
+    return 1
+
+
+def resolve_mm_item_limits(mm_processor) -> Dict[str, int]:
+    """Media items one request may carry, keyed by modality name.
+
+    Precedence, highest first:
+
+    1. ``--limit-mm-data-per-request``, an operator's explicit choice;
+    2. the processor's class-level ``IMAGE_NUM_LIMITATION``, for images only;
+    3. the base default, which is unlimited.
+
+    A modality absent from the result is unlimited. Explicitly configured
+    modalities keep their configured order, so a request over two limits at
+    once is reported against the same modality the rust api_server reports
+    (see ``rust/sglang-server/src/api_server/core/prefetch.rs``).
+
+    ``mm_processor`` is read with ``getattr`` because the token-space
+    processors do not derive from ``BaseMultimodalProcessor``; they take the
+    unlimited default until they declare the attribute themselves.
+    """
+    limits: Dict[str, int] = dict(get_mm().limit_mm_data_per_request or {})
+    image_limit = getattr(mm_processor, "IMAGE_NUM_LIMITATION", None)
+    if image_limit is not None:
+        limits.setdefault("image", image_limit)
+    return limits
+
+
+def validate_mm_item_limits(mm_processor, obj) -> None:
+    """Raise ``ValueError`` when ``obj`` carries more media than this server takes.
+
+    ``obj`` is a ``GenerateReqInput`` or ``EmbeddingReqInput``; only its
+    ``<modality>_data`` fields are read. The caller runs this before any media
+    is fetched, decoded or handed to a vision tower, so an over-limit request
+    costs no host or device memory.
+
+    One item of ``image_data`` is one image, whatever its resolution. A video
+    counts once against the ``video`` limit, not once per decoded frame,
+    because the frame count is chosen downstream and the caller only sees what
+    it sent.
+    """
+    for modality, limit in resolve_mm_item_limits(mm_processor).items():
+        count = count_valid_data(getattr(obj, f"{modality}_data", None))
+        if count > limit:
+            raise ValueError(
+                f"{modality.capitalize()} count {count} exceeds limit {limit} per request."
+            )
 
 
 def batch_single_media_input(value):

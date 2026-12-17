@@ -1,0 +1,890 @@
+<html xmlns:o="urn:schemas-microsoft-com:office:office"
+      xmlns:w="urn:schemas-microsoft-com:office:word"
+      xmlns="http://www.w3.org/TR/REC-html40">
+<head>
+<meta charset="utf-8">
+<meta name="ProgId" content="Word.Document">
+<meta name="Generator" content="Microsoft Word">
+<!--[if gte mso 9]><xml><w:WordDocument><w:View>Print</w:View></w:WordDocument></xml><![endif]-->
+<style>@page WordSection1 { size: 21cm 29.7cm; margin: 2cm; }
+ div.WordSection1 { page: WordSection1; }
+ body { font-family: Calibri, sans-serif; font-size: 11pt; }
+ pre { font-family: Consolas, monospace; font-size: 9pt; background: #f5f5f5;
+       border: 1pt solid #ddd; padding: 6pt; }</style>
+</head>
+<body><div class="WordSection1">
+
+<h1>Image number limitation for image processors (issue #8540)</h1>
+
+<p>Branch <b>feat/issue-8540-image-count-limit</b>. Upstream issue:
+https://github.com/sgl-project/sglang/issues/8540</p>
+
+<h2>1. Summary</h2>
+
+<p>Upstream issue #8540 asks for a cap on the number of images a single
+multimodal request may carry, so that one request cannot drive the server out of
+memory. It proposes three steps: a per-processor constant, validation in the base
+processor, and a server argument that changes the value. This branch adds the
+missing per-processor piece and wires it into the request-validation gate that
+already exists. <b>BaseMultimodalProcessor</b> gains an
+<b>IMAGE_NUM_LIMITATION</b> class attribute that defaults to <b>None</b>
+(unlimited), a subclass may override it, and <b>--limit-mm-data-per-request</b>
+overrides both. The gate stays where it already is,
+<b>TokenizerManager._validate_mm_limits</b>, so no per-model processor file
+changes. The same change also fixes the item count, which previously counted the
+<b>None</b> placeholders that batch normalization inserts for text-only entries.</p>
+
+<table border=1 cellpadding=4 cellspacing=0>
+<tr><td><b>Field</b></td><td><b>Value</b></td></tr>
+<tr><td>Issue</td><td>[Feature] Implement Image Number Limitation for Image Processors</td></tr>
+<tr><td>Upstream link</td><td>https://github.com/sgl-project/sglang/issues/8540</td></tr>
+<tr><td>Branch</td><td>feat/issue-8540-image-count-limit</td></tr>
+<tr><td>Type</td><td>Feat</td></tr>
+<tr><td>Affected modules</td><td>srt/multimodal/processors/base_processor.py,
+srt/multimodal/mm_utils.py, srt/managers/tokenizer_manager.py,
+srt/arg_groups/fields/mm.py</td></tr>
+</table>
+
+<p>The diff is 85 insertions and 14 deletions across four source files and the
+generated server-argument reference, plus one new unit test.</p>
+
+<h2>2. Background</h2>
+
+<h3>2.1 How a multimodal request reaches a GPU</h3>
+
+<p>A chat request with images arrives at an HTTP entrypoint
+(<b>/v1/chat/completions</b>, handled by
+<b>srt/entrypoints/openai/serving_chat.py</b>, or <b>/generate</b>, handled by
+<b>srt/entrypoints/http_server.py</b>). The entrypoint turns the request into a
+<b>GenerateReqInput</b>, whose <b>image_data</b>, <b>video_data</b> and
+<b>audio_data</b> fields hold whatever the caller sent: URLs, file paths, base64
+strings, raw bytes, PIL images, or pre-computed embeddings.</p>
+
+<p><b>TokenizerManager.generate_request</b>
+(srt/managers/tokenizer_manager.py:1327) then calls
+<b>_tokenize_one_request</b> (:1634) once per request. For a request that carries
+media, that method:</p>
+
+<ol>
+<li>checks the request against the served model (for example, it rejects audio
+when the checkpoint's audio tower is disabled),</li>
+<li>enters <b>media_budget()</b>, the host-memory accounting context,</li>
+<li>calls <b>_validate_mm_limits(obj)</b>,</li>
+<li>calls <b>mm_processor.process_mm_data_async(...)</b>, which fetches and
+decodes the media and runs the Hugging Face image processor,</li>
+<li>sends the resulting <b>MultimodalDataItem</b> objects to the scheduler over
+ZMQ.</li>
+</ol>
+
+<p>Step 4 is where the memory goes. Everything before it is cheap: the request
+holds only URLs or encoded bytes.</p>
+
+<h3>2.2 What "fast image processor" means here</h3>
+
+<p>Transformers ships a "fast" image processor for most vision models: instead of
+PIL and NumPy on the CPU, it resizes and normalizes with torchvision tensor ops,
+which SGLang can place on a GPU. <b>--mm-preprocessing-device</b> and
+<b>_fast_image_processor_device</b> decide the device; by default this is the same
+device as <b>--base-gpu-id</b>, which is the GPU the scheduler loads weights and
+the KV cache pool onto.</p>
+
+<p>Preprocessing one image materializes several full-resolution float tensors at
+once: the decoded uint8 image, the resized float copy, the normalized copy, and
+the patch-split view. For a 4K image (3840x2160) a single float32 RGB copy is
+3840 * 2160 * 3 * 4 bytes, about 95 MiB, so a handful of live copies per image
+reaches the "roughly 1 GiB for each 4K image" that the issue reports. That memory
+is allocated in the tokenizer process, on a device whose free memory the
+scheduler has already budgeted for KV cache.</p>
+
+<p><b>BaseMultimodalProcessor.retry_on_cpu_after_gpu_oom</b>
+(srt/multimodal/processors/base_processor.py:271) exists because this already
+happens: when preprocessing hits a CUDA OOM, <b>retry_on_cpu_after_gpu_oom</b>
+(srt/multimodal/serving_preprocessing.py:39) logs a warning and redoes the work on
+the CPU. That is a recovery path, not a bound. It fires after the allocation
+failed, it does not stop the next request from doing the same, and when the retry
+is not available the caller gets a 500.</p>
+
+<h3>2.3 What already existed</h3>
+
+<p><b>--limit-mm-data-per-request</b> is an existing server argument
+(srt/arg_groups/fields/mm.py:171) that takes a JSON object such as
+'{"image": 5, "video": 1, "audio": 1}'. <b>_validate_mm_limits</b>
+(srt/managers/tokenizer_manager.py:2369 on main) enforces it, and the rust
+api_server enforces the same limits in its prefetch stage
+(rust/sglang-server/src/api_server/core/prefetch.rs) with a byte-identical error
+message. So step 3 of the issue, "incorporate a server argument", is already done
+upstream, and so is the enforcement point.</p>
+
+<p>What did not exist is steps 1 and 2: a per-processor constant and a default. A
+search for the names the issue uses finds nothing:</p>
+
+<pre>grep -rn "IMAGE_NUM_LIMIT\|image_num_limit" python/sglang/srt/
+# no matches on main</pre>
+
+<p><b>InternVLProcessor.IMAGE_MAX_NUM = 12</b>
+(srt/multimodal/processors/internvl.py:33) looks like a per-processor image cap
+but is not one. It is the maximum number of dynamic <i>tiles</i> InternVL cuts a
+single image into, used as max_num=IMAGE_MAX_NUM in dynamic_preprocess
+(internvl.py:144); it bounds work per image, not images per request. Comments on
+the issue that read it as an existing per-processor count limit are mistaken.</p>
+
+<p><b>max_image_tokens</b> is also unrelated: it is a token budget (for example
+srt/configs/muse_glimmer_processing.py:96), which bounds how many prompt tokens
+one image expands into after preprocessing. A token budget does not stop a request
+from preprocessing 200 images; the cost this issue is about is paid before any
+token count is known.</p>
+
+<h2>3. Root cause / motivation</h2>
+
+<p>The upstream issue states it plainly:</p>
+
+<table border=1 cellpadding=6 cellspacing=0>
+<tr><td bgcolor="#f5f5f5"><i>"At present, there is no limitation on the number of
+images during the processing of mm data. It is necessary to impose such a
+limitation to prevent potential OOM and other problems. (When using fast image
+processor, the GPU memory usage is roughly <b>1GiB</b> for each <b>4K</b>
+image)"</i></td></tr>
+</table>
+
+<p>Three gaps make that true on main:</p>
+
+<ol>
+<li><b>No default.</b> <b>_validate_mm_limits</b> returns immediately when
+<b>--limit-mm-data-per-request</b> is unset, which is the default. An operator who
+has never heard of the flag runs with no cap at all, and a single request with 200
+images is accepted and preprocessed.</li>
+<li><b>No way for a model to express its own cost.</b> Two models do not have the
+same per-image cost, so the right cap is model-dependent, but a processor has
+nowhere to say so. The issue's step 1 asks for exactly this.</li>
+<li><b>The count is wrong for padded batches.</b> len(data) counts every list
+element, including the None placeholders that
+<b>GenerateReqInput._normalize_image_data</b> (srt/managers/io_struct.py:788)
+inserts so a batch's media lists line up with its prompts. A batch entry whose
+image_data is [None] carries no image, as <b>has_valid_data</b>
+(srt/multimodal/mm_utils.py:63) agrees, but the old counter scored it as one. A
+limit of 0 for a modality is a real configuration - the EmbeddingGemma2 cookbook
+page uses --limit-mm-data-per-request '{"image": 0, "video": 0, "audio": 0}' to
+keep the vision tower off the GPU - so a batch entry that carries audio and an
+image_data of [None] was rejected for an image it never sent.</li>
+</ol>
+
+<h2>4. Code walkthrough - before</h2>
+
+<h3>4.1 python/sglang/srt/managers/tokenizer_manager.py:2369</h3>
+
+<pre>    def _validate_mm_limits(
+        self, obj: Union[GenerateReqInput, EmbeddingReqInput]
+    ) -&gt; None:
+        if not get_mm().limit_mm_data_per_request:   # (1) unset means no cap
+            return
+
+        for modality, limit in get_mm().limit_mm_data_per_request.items():
+            data = getattr(obj, f"{modality}_data", None)
+            if data:                                 # (2) [None] is truthy
+                count = len(data) if isinstance(data, list) else 1   # (3)
+                if count &gt; limit:
+                    raise ValueError(
+                        f"{modality.capitalize()} count {count} exceeds limit {limit} per request."
+                    )</pre>
+
+<ol>
+<li>The server argument is the only source of a limit. Unset, which is the
+default, means the gate does nothing.</li>
+<li>[None], the placeholder a text-only batch entry carries, passes this
+truthiness check.</li>
+<li>len() counts placeholders and does not flatten a nested list, so the count
+does not match what has_valid_data calls media.</li>
+</ol>
+
+<p>The mechanism around it is already right, and this branch keeps it: raising
+ValueError from here is how every other request-validation failure in this method
+reports itself, and the entrypoints turn it into a 400
+(srt/entrypoints/openai/serving_base.py:153,
+srt/entrypoints/http_server.py:1078).</p>
+
+<h3>4.2 python/sglang/srt/multimodal/processors/base_processor.py:276</h3>
+
+<p>The class-attribute block that per-model processors override has no image-count
+entry. <b>auto_mm_preprocess_cache_size_mb</b> is the precedent this branch
+follows, down to the comment that spells out the override rule:</p>
+
+<pre>    # Models opt in by assigning a non-zero default. A user-provided server
+    # argument overrides this value; zero disables storage and cache-key work.
+    auto_mm_preprocess_cache_size_mb = 0
+    ...
+    # Set only where the vision tower casts pixel values to the model dtype
+    # before any arithmetic; the processor then sends them in that dtype.
+    pixel_values_in_model_dtype = False</pre>
+
+<h3>4.3 python/sglang/srt/arg_groups/fields/mm.py:171</h3>
+
+<pre>    limit_mm_data_per_request: A[
+        Optional[Union[str, Dict[str, int]]],
+        Arg(
+            help='Limit the number of multimodal inputs per request. e.g. \'{"image": 1, "video": 1, "audio": 1}\'',
+            type_parser=json.loads,
+        ),
+    ] = None</pre>
+
+<p>The help text says what the flag sets but not what happens to a modality left
+out, nor whether a video counts once or once per frame.</p>
+
+<h2>5. Code walkthrough - after</h2>
+
+<h3>5.1 python/sglang/srt/multimodal/processors/base_processor.py:296</h3>
+
+<pre>    # Images one request may carry. None means unlimited, so every model keeps
+    # the behaviour it has today; a model assigns a number when its own
+    # preprocessing makes a large image batch expensive (a fast image processor
+    # holds roughly 1 GiB of GPU memory per 4K image). An explicit
+    # --limit-mm-data-per-request entry for "image" overrides this value. The
+    # gate that reads it is `mm_utils.validate_mm_item_limits`, called from
+    # `TokenizerManager._validate_mm_limits` before any media is fetched.
+    IMAGE_NUM_LIMITATION: Optional[int] = None</pre>
+
+<p>Decisions behind this:</p>
+
+<ul>
+<li><b>The name is the issue's.</b> IMAGE_NUM_LIMITATION is what the issue's step
+1 asks for and what the design discussion on #21838 and #38660 converged on. Upper
+case matches the neighbouring per-processor constants (IMAGE_MAX_NUM,
+VIDEO_MAX_NUM, IM_START_TOKEN_ID); the lower-case attributes in this block are
+flags rather than numbers a model tunes.</li>
+<li><b>The default is None, not the 5 the issue suggests.</b> A default of 5 would
+reject requests that work today, which is a breaking change for anyone already
+sending six images, and the right number is model-dependent and not measurable in
+this sandbox. None keeps every served model behaving exactly as it does on main
+until an operator opts in. This is an assumption, and it is a deliberate departure
+from the issue text: see section 7.</li>
+<li><b>It lives on the base class, not in each processor.</b> One attribute with
+an inherited default means a model opts in with a single line, and none of the 74
+files under srt/multimodal/processors/ change.</li>
+</ul>
+
+<h3>5.2 python/sglang/srt/multimodal/mm_utils.py:86</h3>
+
+<pre>def resolve_mm_item_limits(mm_processor) -&gt; Dict[str, int]:
+    """Media items one request may carry, keyed by modality name.
+
+    Precedence, highest first:
+
+    1. ``--limit-mm-data-per-request``, an operator's explicit choice;
+    2. the processor's class-level ``IMAGE_NUM_LIMITATION``, for images only;
+    3. the base default, which is unlimited.
+
+    A modality absent from the result is unlimited. Explicitly configured
+    modalities keep their configured order, so a request over two limits at
+    once is reported against the same modality the rust api_server reports
+    (see ``rust/sglang-server/src/api_server/core/prefetch.rs``).
+
+    ``mm_processor`` is read with ``getattr`` because the token-space
+    processors do not derive from ``BaseMultimodalProcessor``; they take the
+    unlimited default until they declare the attribute themselves.
+    """
+    limits: Dict[str, int] = dict(get_mm().limit_mm_data_per_request or {})
+    image_limit = getattr(mm_processor, "IMAGE_NUM_LIMITATION", None)
+    if image_limit is not None:
+        limits.setdefault("image", image_limit)
+    return limits</pre>
+
+<p>Decisions behind this:</p>
+
+<ul>
+<li><b>setdefault, not update, encodes the precedence.</b> The server argument is
+copied first and the processor default only fills a gap, so an explicit
+{"image": 10} beats a processor that asked for 2, in both directions. A configured
+{"image": 0} also survives, which limits.get("image") or ... would have
+dropped.</li>
+<li><b>Copying the configured dict first preserves its order.</b> The loop reports
+the first over-limit modality, and the rust prefetch gate does the same in the same
+order. An inherited image limit is appended last, so it never displaces an
+operator's configured modality in the error.</li>
+<li><b>getattr instead of an attribute access or a method.</b>
+TokenSpaceSGLangProcessor
+(srt/multimodal/token_space_mm_process/serving_processor.py:59) is a valid
+mm_processor and does not subclass BaseMultimodalProcessor, so a method on the base
+class would raise AttributeError for those models.</li>
+<li><b>It lives in mm_utils.py, next to has_valid_data.</b> That module already
+holds the request-level media helpers this one has to agree with, it already
+imports get_mm, and putting the resolver there keeps base_processor.py (1764 lines,
+against the contribution guide's 2000-line ceiling) from growing and avoids a new
+module-level import between the two files. The constant itself stays on the base
+processor, which is what the issue's step 1 asks for.</li>
+</ul>
+
+<h3>5.3 python/sglang/srt/multimodal/mm_utils.py:111</h3>
+
+<pre>def validate_mm_item_limits(mm_processor, obj) -&gt; None:
+    """Raise ``ValueError`` when ``obj`` carries more media than this server takes.
+
+    ``obj`` is a ``GenerateReqInput`` or ``EmbeddingReqInput``; only its
+    ``&lt;modality&gt;_data`` fields are read. The caller runs this before any media
+    is fetched, decoded or handed to a vision tower, so an over-limit request
+    costs no host or device memory.
+
+    One item of ``image_data`` is one image, whatever its resolution. A video
+    counts once against the ``video`` limit, not once per decoded frame,
+    because the frame count is chosen downstream and the caller only sees what
+    it sent.
+    """
+    for modality, limit in resolve_mm_item_limits(mm_processor).items():
+        count = count_valid_data(getattr(obj, f"{modality}_data", None))
+        if count &gt; limit:
+            raise ValueError(
+                f"{modality.capitalize()} count {count} exceeds limit {limit} per request."
+            )</pre>
+
+<p>Decisions behind this:</p>
+
+<ul>
+<li><b>The loop is a plain function, not a method.</b> A CPU test can then call
+the gate directly with a real GenerateReqInput and a real processor class, instead
+of assembling a TokenizerManager with __new__ and hand-set attributes.
+scripts/lint/check_test_constructor_bypass.py rejects new __new__ call sites in
+tests and names this exact remedy: "move the logic under test into a plain module
+the test constructs directly".</li>
+<li><b>No early return for an empty limit set.</b> Iterating an empty dict is the
+same no-op, with one branch fewer to keep in step with the resolver.</li>
+<li><b>The error message is unchanged from main, deliberately.</b> The rust
+api_server reproduces this string byte for byte and asserts on it
+(rust/sglang-server/src/api_server/core/prefetch.rs, test
+per_modality_limits_match_python_before_fetching). It already names both the actual
+count and the limit, which is what a caller needs.</li>
+<li><b>ValueError, not assert and not truncation.</b> An assertion would be
+stripped under python -O and would read as a 500; silently dropping images would
+answer a question the caller did not ask.</li>
+</ul>
+
+<h3>5.4 python/sglang/srt/multimodal/mm_utils.py:71</h3>
+
+<pre>def count_valid_data(data) -&gt; int:
+    """Media items one request carries for a modality.
+
+    Counts the same items :func:`has_valid_data` reads as media, so a ``None``
+    placeholder does not count: batch normalization fills the media list of a
+    text-only batch entry with ``None``, and counting those would reject a
+    request that carries no media at all.
+    """
+    if data is None:
+        return 0
+    if isinstance(data, list):
+        return sum(1 for item in flatten_nested_list(data) if item is not None)
+    return 1</pre>
+
+<p>This sits next to has_valid_data and mirrors it exactly: same None handling,
+same flatten_nested_list, so "does this request carry media" and "how much media
+does it carry" cannot disagree. count_valid_data(x) &gt; 0 is now equivalent to
+has_valid_data(x).</p>
+
+<h3>5.5 python/sglang/srt/managers/tokenizer_manager.py:2369</h3>
+
+<pre>    def _validate_mm_limits(
+        self, obj: Union[GenerateReqInput, EmbeddingReqInput]
+    ) -&gt; None:
+        """Reject a request that carries more media than this server accepts.
+
+        The cap is ``--limit-mm-data-per-request``, else the processor's own
+        ``IMAGE_NUM_LIMITATION`` for images, else unlimited. Too many items is
+        the caller's error, so ``validate_mm_item_limits`` raises
+        ``ValueError``, which the HTTP and OpenAI entrypoints return as a 400
+        rather than a 500.
+        """
+        validate_mm_item_limits(self.mm_processor, obj)</pre>
+
+<p>Decisions behind this:</p>
+
+<ul>
+<li><b>The gate did not move.</b> The issue says "modify the baseprocessor to
+utilize this constant for request validation", but the base processor's own entry
+points (load_mm_data, validate_mm_data) are reached only by the 57 of the 74 files
+under srt/multimodal/processors/ that mention them, and only after the request has
+been admitted and its media fetched. _validate_mm_limits, called at
+tokenizer_manager.py:1757, is the one point every media-bearing request passes
+through before any fetch, and self.mm_processor is guaranteed non-None there
+(:1744 only enters this block when it is set). The constant lives on the base
+processor, as the issue asks; the enforcement reads it from the single chokepoint,
+so no per-model processor file changes.</li>
+<li><b>The method stays, as a one-line delegation.</b> _validate_mm_limits is the
+name the rust port's comments point at and the name existing tests patch
+(test_tokenizer_manager_audio_rejection.py), so renaming or removing it would churn
+more than it gains.</li>
+</ul>
+
+<h3>5.6 python/sglang/srt/arg_groups/fields/mm.py:174</h3>
+
+<pre>            help='Limit the number of multimodal inputs per request. e.g. \'{"image": 1, "video": 1, "audio": 1}\'. '
+            "A request over a limit is rejected with a 400 before any media is "
+            "fetched. A modality left out is unlimited, except that images fall "
+            "back to the processor's IMAGE_NUM_LIMITATION where it sets one. A "
+            "video counts once, not once per decoded frame.",</pre>
+
+<p>The matching row in docs/docs/advanced_features/server_arguments.mdx carries the
+same text, which is what
+test/registered/unit/server_args/test_server_args_docs_coverage.py asks for ("lift
+the help text from the field's Arg(help=...)").</p>
+
+<h3>5.7 Counting rule, stated precisely</h3>
+
+<table border=1 cellpadding=4 cellspacing=0>
+<tr><td bgcolor="#f5f5f5"><b>Input</b></td><td bgcolor="#f5f5f5"><b>Counts as</b></td></tr>
+<tr><td>One URL, path, base64 string, byte string or PIL image in image_data</td><td>1 image</td></tr>
+<tr><td>Five images in one chat message, or spread over five messages</td><td>5 images, because they arrive as five image_data entries</td></tr>
+<tr><td>A nested list, e.g. [["a.png", "b.png"]]</td><td>2 images (the list is flattened)</td></tr>
+<tr><td>A None entry, [], or [None]</td><td>0 images</td></tr>
+<tr><td>One {"format": "precomputed_embedding", ...} item</td><td>1 image</td></tr>
+<tr><td>One video in video_data</td><td>1 video, never N frames</td></tr>
+<tr><td>One audio clip in audio_data</td><td>1 audio</td></tr>
+</table>
+
+<p>Videos count once per clip and not once per frame on purpose. The frame count
+is chosen downstream, by frame_count_limit in
+base_processor.submit_data_loading_tasks and by model-specific settings such as
+InternVLProcessor.DEFAULT_VIDEO_NUM_FRAMES; a caller that sends one clip and is
+told "Image count 32 exceeds limit 5" would be told about a number it never chose.
+An operator who wants to bound frame-expanded work sets the video limit, which is
+enforced here in the same loop.</p>
+
+<h2>6. Flowcharts</h2>
+
+<h3>6.1 Diagram 1 - where the gate sits in the multimodal request lifecycle</h3>
+
+<table border=0 cellpadding=0 cellspacing=0 width="100%">
+<tr><td width="58%" valign="top">
+
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td align="center">HTTP POST /v1/chat/completions or /generate</td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td align="center">entrypoint builds GenerateReqInput:<br>
+image_data / video_data / audio_data, still URLs or bytes</td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td align="center">TokenizerManager.generate_request<br>
+<i>tokenizer_manager.py:1327</i></td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td align="center">_tokenize_one_request<br>
+<i>tokenizer_manager.py:1634</i></td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td align="center">obj.contains_mm_input()? &#8594; yes<br>
+<i>no &#8594; tokenize text only, gate never runs</i></td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td align="center">media_budget() context</td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%" bgcolor="#fff3cd">
+<tr><td align="center"><b>GATE: _validate_mm_limits</b><br>
+&#8594; validate_mm_item_limits (mm_utils.py:111)<br>
+count_valid_data(obj.&lt;modality&gt;_data) vs. the resolved limit<br>
+<i>tokenizer_manager.py:2369, called at :1757</i></td></tr>
+</table>
+<p align="center">&#8595; within limits &#8594; (see box at right for over-limit)</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td align="center">mm_processor.process_mm_data_async</td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td align="center">load_mm_data &#8594; _load_media_lists<br>
+fetch URLs, decode images</td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%" bgcolor="#ddf4ff">
+<tr><td align="center">HF fast image processor on base_gpu_id<br>
+resize + normalize, ~1 GiB of GPU memory per 4K image</td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td align="center">MultimodalDataItem list &#8594; ZMQ &#8594; Scheduler<br>
+prefill &#8594; vision tower forward</td></tr>
+</table>
+
+</td><td width="4%">&nbsp;</td><td width="38%" valign="top">
+
+<p><b>Limit resolution, read by the gate</b></p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td><b>resolve_mm_item_limits</b><br><i>mm_utils.py:86</i><br><br>
+1. --limit-mm-data-per-request<br><br>
+2. processor IMAGE_NUM_LIMITATION<br>
+<i>(base_processor.py:303, images only)</i><br><br>
+3. base default: unlimited<br><br>
+<i>The first source that sets the modality wins.</i></td></tr>
+</table>
+
+<p><b>Over-limit outcome</b></p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%" bgcolor="#ffebe9">
+<tr><td align="center">count &gt; limit: raise ValueError<br>
+&#8594; 400 Bad Request<br>
+<i>nothing fetched, nothing allocated</i></td></tr>
+</table>
+
+</td></tr>
+</table>
+
+<p><b>Caption.</b> Where the gate sits in the multimodal request lifecycle,
+highest-precedence limit source first.</p>
+
+<p><b>Reading it.</b> Everything above the gate is metadata. The request holds
+strings and byte buffers, and nothing has been fetched or allocated on a device.
+The gate is the last point at which rejecting a request is free. One step later,
+_load_media_lists fetches and decodes every item, and the step after that hands
+them to the fast image processor on --base-gpu-id, which is the same device the
+scheduler sized its KV cache pool against. The limit is resolved from three sources
+in order, and the first that sets a value for the modality wins.</p>
+
+<p>Mermaid source for this diagram:</p>
+
+<pre>flowchart TD
+    A["HTTP POST /v1/chat/completions&lt;br/&gt;or /generate"] --&gt; B["entrypoint builds GenerateReqInput&lt;br/&gt;image_data / video_data / audio_data&lt;br/&gt;still URLs or encoded bytes"]
+    B --&gt; C["TokenizerManager.generate_request&lt;br/&gt;tokenizer_manager.py:1327"]
+    C --&gt; D["_tokenize_one_request&lt;br/&gt;tokenizer_manager.py:1634"]
+    D --&gt; E{"obj.contains_mm_input()?"}
+    E -- no --&gt; F["tokenize text only"]
+    E -- yes --&gt; G["media_budget() context"]
+    G --&gt; H["GATE: _validate_mm_limits -&gt; validate_mm_item_limits&lt;br/&gt;tokenizer_manager.py:2369, mm_utils.py:111"]
+    H --&gt; I["resolve_mm_item_limits&lt;br/&gt;mm_utils.py:86"]
+    I --&gt; I1["--limit-mm-data-per-request"]
+    I --&gt; I2["processor IMAGE_NUM_LIMITATION&lt;br/&gt;base_processor.py:303"]
+    I --&gt; I3["base default: unlimited"]
+    H -- "count &gt; limit" --&gt; X["raise ValueError&lt;br/&gt;-&gt; 400 Bad Request&lt;br/&gt;nothing fetched"]
+    H -- "within limits" --&gt; J["mm_processor.process_mm_data_async"]
+    J --&gt; K["load_mm_data -&gt; _load_media_lists&lt;br/&gt;fetch URLs, decode images"]
+    K --&gt; L["HF fast image processor&lt;br/&gt;resize + normalize on base_gpu_id&lt;br/&gt;~1 GiB of GPU memory per 4K image"]
+    L --&gt; M["MultimodalDataItem list -&gt; ZMQ"]
+    M --&gt; N["Scheduler prefill -&gt; vision tower forward"]
+
+    style H fill:#fff3cd,stroke:#856404
+    style X fill:#f8d7da,stroke:#721c24
+    style L fill:#d1ecf1,stroke:#0c5460</pre>
+
+<h3>6.2 Diagram 2 - before vs. after, for an over-limit request</h3>
+
+<table border=0 cellpadding=0 cellspacing=0 width="100%">
+<tr>
+<td width="48%" valign="top">
+<p align="center"><b>Before: 40 images, flag unset</b></p>
+
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td align="center">POST with 40 image URLs</td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td align="center">_validate_mm_limits<br>
+<i>limit_mm_data_per_request set?</i></td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td align="center">no (the default)<br>
+<i>return early: no cap at all</i></td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td align="center">fetch and decode 40 images</td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td align="center">fast image processor on base_gpu_id</td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%" bgcolor="#ffebe9">
+<tr><td align="center"><b>CUDA OOM in the tokenizer process</b><br>
+<i>retry_on_cpu_after_gpu_oom: warn and redo on CPU,
+or 500 if unavailable</i></td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%" bgcolor="#ffebe9">
+<tr><td align="center">scheduler on the same GPU sees less free memory
+than it budgeted</td></tr>
+</table>
+
+</td>
+<td width="4%">&nbsp;</td>
+<td width="48%" valign="top">
+<p align="center"><b>After: same request, cap of 5</b></p>
+
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td align="center">POST with 40 image URLs</td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td align="center">_validate_mm_limits<br>
+&#8594; validate_mm_item_limits<br>
+&#8594; resolve_mm_item_limits</td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td align="center"><i>server arg &gt; IMAGE_NUM_LIMITATION &gt; unlimited</i><br>
+resolved limit: 5</td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%">
+<tr><td align="center">count_valid_data(image_data) = 40</td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%" bgcolor="#fff3cd">
+<tr><td align="center">40 &gt; 5: raise ValueError<br>
+<i>"Image count 40 exceeds limit 5 per request."</i></td></tr>
+</table>
+<p align="center">&#8595;</p>
+<table border=1 cellpadding=5 cellspacing=0 width="100%" bgcolor="#dafbe1">
+<tr><td align="center"><b>400 Bad Request</b><br>
+<i>no fetch, no decode, no GPU allocation</i></td></tr>
+</table>
+
+</td></tr>
+</table>
+
+<p><b>Caption.</b> Before and after, for an over-limit request. Both columns start
+at the same line of _validate_mm_limits.</p>
+
+<p><b>Reading it.</b> The two paths diverge at the same line. Before, an unset
+server argument short-circuits the gate, so the request is admitted and the cost
+is discovered as a CUDA OOM several steps later, inside the tokenizer process, on
+the device the scheduler shares. The existing CPU retry turns that into degraded
+latency rather than a crash, but it fires after the allocation failed and does not
+stop the next such request. After, the gate has a value to compare against even
+with the server argument unset, so the request is refused at the cheapest possible
+point, with a message that names both the count and the limit. Note that in both
+columns the default is still unlimited; the "after" column is what happens once a
+processor or an operator sets a cap.</p>
+
+<p>Mermaid source for this diagram:</p>
+
+<pre>flowchart TD
+    subgraph BEFORE["Before: 40 images, --limit-mm-data-per-request unset"]
+        B1["POST with 40 image URLs"] --&gt; B2["_validate_mm_limits"]
+        B2 --&gt; B3{"limit_mm_data_per_request set?"}
+        B3 -- "no (the default)" --&gt; B4["return: no cap"]
+        B4 --&gt; B5["fetch and decode 40 images"]
+        B5 --&gt; B6["fast image processor on base_gpu_id"]
+        B6 --&gt; B7["CUDA OOM in the tokenizer process"]
+        B7 --&gt; B8["retry_on_cpu_after_gpu_oom:&lt;br/&gt;warn and redo on CPU,&lt;br/&gt;or 500 if unavailable"]
+        B8 --&gt; B9["scheduler on the same GPU&lt;br/&gt;sees less free memory than budgeted"]
+    end
+
+    subgraph AFTER["After: same request, processor or operator set a cap of 5"]
+        A1["POST with 40 image URLs"] --&gt; A2["_validate_mm_limits&lt;br/&gt;-&gt; validate_mm_item_limits"]
+        A2 --&gt; A3["resolve_mm_item_limits&lt;br/&gt;server arg &gt; IMAGE_NUM_LIMITATION &gt; unlimited"]
+        A3 --&gt; A4["count_valid_data(image_data) = 40"]
+        A4 --&gt; A5{"40 &gt; 5?"}
+        A5 -- yes --&gt; A6["ValueError: Image count 40 exceeds limit 5 per request."]
+        A6 --&gt; A7["400 Bad Request&lt;br/&gt;no fetch, no decode, no GPU allocation"]
+    end
+
+    style B7 fill:#f8d7da,stroke:#721c24
+    style B9 fill:#f8d7da,stroke:#721c24
+    style A7 fill:#d4edda,stroke:#155724</pre>
+
+<h2>7. Behavioural contract</h2>
+
+<p>What callers may rely on after this change:</p>
+
+<ul>
+<li><b>Default behaviour is unchanged.</b>
+BaseMultimodalProcessor.IMAGE_NUM_LIMITATION is None, no in-tree processor
+overrides it, and --limit-mm-data-per-request still defaults to unset. A deployment
+that does not set the flag accepts exactly the requests it accepted before. This is
+the recorded assumption of this branch, and it departs from the issue's suggested
+IMAGE_NUM_LIMITATION = 5.</li>
+<li><b>Precedence is fixed and total:</b> an explicit --limit-mm-data-per-request
+entry for a modality beats the processor's IMAGE_NUM_LIMITATION, which beats the
+base default of unlimited. A limit of 0 is a real limit, not "unset".</li>
+<li><b>Rejection is a 400 with a stable message:</b>
+"&lt;Modality&gt; count &lt;n&gt; exceeds limit &lt;m&gt; per request." The rust
+api_server produces the same string for the same condition.</li>
+<li><b>Rejection happens before any media is fetched.</b> An over-limit request
+consumes no media bandwidth, no host memory for decoded pixels, and no device
+memory.</li>
+<li><b>Counting follows the table in section 5.7.</b> In particular one video is
+one item, not one item per frame.</li>
+<li><b>A None media placeholder no longer counts.</b> This is the one behaviour
+change visible with the flag set: a batch entry whose image_data is [None] or
+[[None]] is now counted as zero images instead of one. Only a configuration of
+{"image": 0} could observe the old behaviour, and only by rejecting a request that
+carried no image.</li>
+</ul>
+
+<p>Intentionally left unchanged:</p>
+
+<ul>
+<li><b>No new server argument.</b> --limit-mm-data-per-request already covers the
+issue's step 3. A second flag such as --max-images-per-request would be a duplicate
+surface with undefined interaction.</li>
+<li><b>No per-model IMAGE_NUM_LIMITATION values.</b> Setting one for any shipped
+model would reject requests that work today, and the right number per model cannot
+be measured here.</li>
+<li><b>max_image_tokens is untouched.</b> It is a separate, orthogonal budget: it
+bounds how many prompt tokens one image expands into <i>after</i> preprocessing,
+whereas IMAGE_NUM_LIMITATION bounds how many images are preprocessed at all. A
+server may set both; neither implies the other, and they are checked at different
+stages.</li>
+<li><b>The rust api_server prefetch gate is untouched.</b> It reads
+--limit-mm-data-per-request as passed through srt/rust_server/config.py:237 and does
+not see a processor's IMAGE_NUM_LIMITATION. With the default of None the two paths
+agree exactly. A future model that sets IMAGE_NUM_LIMITATION would be capped on the
+python tokenizer path but not in rust-server mode, where the operator must set the
+flag. This gap is recorded rather than closed, to keep the diff to the python path
+the issue names.</li>
+<li><b>InternVLProcessor.IMAGE_MAX_NUM</b> stays a tile count. It is not an image
+count and is not consulted by the gate.</li>
+</ul>
+
+<h2>8. Testing and verification</h2>
+
+<h3>8.1 What was run</h3>
+
+<ul>
+<li>/usr/bin/python3.13 -m compileall -q on all four changed source files and the
+new test: clean.</li>
+<li>The repo pre-commit suite via /workshop/tools/run-precommit.sh on every changed
+file, until clean.</li>
+<li>Every assertion the new unit test makes, replayed against the <b>real function
+bodies</b>: a standalone script parses mm_utils.py with ast, lifts
+count_valid_data, resolve_mm_item_limits and validate_mm_item_limits out of it
+verbatim, and executes them under python3.13 -I with only get_mm and
+flatten_nested_list stubbed and GenerateReqInput replaced by a SimpleNamespace
+carrying the same three &lt;modality&gt;_data attributes. All 33 assertions pass,
+covering every row of the counting and precedence tables above. This is not a
+substitute for running the test, because it does not exercise the imports, the CI
+registration or CustomTestCase, but it does exercise the shipped logic.</li>
+</ul>
+
+<h3>8.2 What was not run, and why</h3>
+
+<p><b>The test suite was not executed.</b> This sandbox has no GPU, sglang is not
+installed and cannot be installed here, and the default interpreter is Python 3.9
+while the package requires 3.11 or newer. The new unit test is CPU-only and loads
+no weights by design, but it imports sglang.srt.multimodal.mm_utils,
+sglang.srt.multimodal.processors.base_processor and sglang.srt.managers.io_struct,
+so it cannot run until sglang is importable.</p>
+
+<p>A reviewer with a working environment should run:</p>
+
+<pre>pytest test/registered/unit/multimodal/test_mm_item_limits.py -v</pre>
+
+<p>and, for the two existing tests that touch the same surfaces (the call site of
+the gate, and the server-argument documentation row):</p>
+
+<pre>pytest test/registered/unit/managers/test_tokenizer_manager_audio_rejection.py \
+       test/registered/unit/server_args/test_server_args_docs_coverage.py -v</pre>
+
+<p>An end-to-end check, which also needs a GPU and a VLM checkpoint:</p>
+
+<pre>python3 -m sglang.launch_server \
+  --model-path Qwen/Qwen2.5-VL-7B-Instruct \
+  --limit-mm-data-per-request '{"image": 2}' \
+  --port 30000
+# a request with three images must return 400 with
+# "Image count 3 exceeds limit 2 per request."</pre>
+
+<h3>8.3 What the new test covers</h3>
+
+<p>test/registered/unit/multimodal/test_mm_item_limits.py calls
+validate_mm_item_limits and resolve_mm_item_limits directly with a real
+GenerateReqInput and two real BaseMultimodalProcessor subclasses defined in the test
+file, one taking the base default and one overriding IMAGE_NUM_LIMITATION = 2. The
+subclasses are passed as classes, not instances: the limit is a class attribute, so
+getattr reads the same value either way, and the test needs no server, HF processor
+or weights. Only --limit-mm-data-per-request is mocked, by patching get_mm in
+mm_utils; every assertion is on a real return value or a real raised error.</p>
+
+<table border=1 cellpadding=4 cellspacing=0>
+<tr><td bgcolor="#f5f5f5"><b>Case</b></td><td bgcolor="#f5f5f5"><b>Assertion</b></td></tr>
+<tr><td>Under the limit, and exactly at it</td><td>1, 4 and 5 images pass a limit of 5</td></tr>
+<tr><td>Over the limit</td><td>ValueError matching "Image count 6 exceeds limit 5 per request."</td></tr>
+<tr><td>Limit unset</td><td>64 images pass with both None and {}</td></tr>
+<tr><td>Processor override beats the base default</td><td>3 images pass the base processor, fail the capped one</td></tr>
+<tr><td>Server argument beats the override</td><td>capped-at-2 processor accepts 4 under {"image": 4}, rejects 2 under {"image": 1}</td></tr>
+<tr><td>None placeholders</td><td>None, [], [None], [[None]] all pass {"image": 0}</td></tr>
+<tr><td>Video counts per clip</td><td>one clip passes {"video": 1}, two clips fail</td></tr>
+<tr><td>Image cap is image-only</td><td>nine audios and nine videos pass a capped processor with no server argument</td></tr>
+<tr><td>Configured order</td><td>the first configured over-limit modality is the one reported</td></tr>
+<tr><td>resolve_mm_item_limits</td><td>base default is None; an object with no attribute is unlimited; configured modalities keep their order with an inherited image limit appended last; a configured 0 is not read as unset</td></tr>
+<tr><td>count_valid_data</td><td>the nine rows of the counting table in section 5.7</td></tr>
+</table>
+
+<p>The call site itself, _validate_mm_limits being reached on the multimodal path,
+is already asserted by
+test/registered/unit/managers/test_tokenizer_manager_audio_rejection.py, test
+test_audio_not_rejected_when_audio_is_not_declared.</p>
+
+<h2>9. Risk, blast radius and rollback</h2>
+
+<p><b>Blast radius.</b> The gate runs on every media-bearing request on the python
+tokenizer path, for every model and every accelerator. It is pure Python on
+metadata: no device code, no new allocation, no change to any kernel, backend or
+attention path. Cost is one dict copy and one getattr per request, plus a flatten of
+the media lists that contains_mm_input already walked.</p>
+
+<p><b>Residual risks.</b></p>
+
+<ul>
+<li>With no server argument and no processor override, resolve_mm_item_limits
+returns {}, the validation loop has nothing to iterate, and the request proceeds
+exactly as on main. There is no behavioural risk for the default configuration; the
+risk surface is entirely in deployments that already set
+--limit-mm-data-per-request.</li>
+<li>For those deployments, the one semantic change is that None placeholders no
+longer count. This can only turn a rejection into an acceptance, never the reverse,
+and only for a request that carried no media for that modality.</li>
+<li>No new module-level import edge was added. tokenizer_manager.py already
+imported has_valid_data from srt/multimodal/mm_utils.py; this change adds
+validate_mm_item_limits to that same import, so there is no new import cycle to
+reason about. mm_utils.py gains no import at all: it already had get_mm and
+flatten_nested_list, and it reads IMAGE_NUM_LIMITATION by getattr rather than
+importing the processor class.</li>
+<li>A processor that sets IMAGE_NUM_LIMITATION is not capped in rust-server mode.
+No processor sets it, so nothing is affected today, but a future model author must
+know to set the flag as well. See section 7.</li>
+</ul>
+
+<p><b>Rollback.</b> Revert the commit. The edits are independent of each other and
+of any state: IMAGE_NUM_LIMITATION is read in one place, count_valid_data and
+resolve_mm_item_limits are each called in one place, and validate_mm_item_limits has
+one caller. Restoring the old body of _validate_mm_limits is enough to get main's
+behaviour back; the new attribute and the three helpers are then unused and
+harmless.</p>
+
+<h2>10. References</h2>
+
+<ul>
+<li>Upstream issue: https://github.com/sgl-project/sglang/issues/8540</li>
+<li>Earlier attempts referenced in the issue thread: #8553, #19606, #21838,
+#38660</li>
+<li>Multimodal request lifecycle walkthrough linked from the issue:
+https://github.com/zhaochenyang20/Awesome-ML-SYS-Tutorial/blob/main/sglang/code-walk-through/multimodal_request_lifecycle.md</li>
+<li>Files changed:
+  <ul>
+  <li>python/sglang/srt/multimodal/processors/base_processor.py</li>
+  <li>python/sglang/srt/multimodal/mm_utils.py</li>
+  <li>python/sglang/srt/managers/tokenizer_manager.py</li>
+  <li>python/sglang/srt/arg_groups/fields/mm.py</li>
+  <li>docs/docs/advanced_features/server_arguments.mdx</li>
+  <li>test/registered/unit/multimodal/test_mm_item_limits.py</li>
+  </ul>
+</li>
+<li>Files read but not changed:
+  <ul>
+  <li>python/sglang/srt/arg_groups/serving_hook.py (validates the flag's modality
+  keys)</li>
+  <li>python/sglang/srt/rust_server/config.py and
+  rust/sglang-server/src/api_server/core/prefetch.rs (the rust enforcement of the
+  same flag)</li>
+  <li>python/sglang/srt/multimodal/processors/internvl.py (IMAGE_MAX_NUM is a tile
+  count)</li>
+  <li>python/sglang/srt/multimodal/serving_preprocessing.py
+  (retry_on_cpu_after_gpu_oom)</li>
+  </ul>
+</li>
+<li>Repo skills consulted: .agents/skills/write-sglang-test for test placement,
+registration and the no-weights rule; test/registered/unit/README.md.</li>
+</ul>
+
+</div></body>
+</html>
