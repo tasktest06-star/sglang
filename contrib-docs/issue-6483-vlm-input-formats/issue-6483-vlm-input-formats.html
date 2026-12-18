@@ -1,0 +1,1173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Varied input formats for the remaining VLM processors — SGLang issue 6483</title>
+<style>
+:root {
+  --bg: #ffffff;
+  --fg: #1b1f24;
+  --muted: #5a6572;
+  --rule: #d8dee4;
+  --code-bg: #f4f6f8;
+  --code-fg: #1b1f24;
+  --kw: #8250df;
+  --str: #0a6b3d;
+  --com: #6a737d;
+  --accent: #0b5fa5;
+  --warn-bg: #fff6e5;
+  --warn-rule: #d9a441;
+  --ok-bg: #eef7ef;
+  --ok-rule: #4c9a5a;
+  --svg-fill: #eef3f8;
+  --svg-fill2: #e7f0e8;
+  --svg-fill3: #fdeeee;
+  --svg-stroke: #4a5568;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #10141a;
+    --fg: #e4e8ee;
+    --muted: #9aa6b4;
+    --rule: #2b333d;
+    --code-bg: #171d25;
+    --code-fg: #e4e8ee;
+    --kw: #c48ff0;
+    --str: #6fd49b;
+    --com: #8b96a3;
+    --accent: #6fb4f0;
+    --warn-bg: #2b2415;
+    --warn-rule: #a8822f;
+    --ok-bg: #15241a;
+    --ok-rule: #3f7a4c;
+    --svg-fill: #1b2733;
+    --svg-fill2: #1a2a1e;
+    --svg-fill3: #2c1d1d;
+    --svg-stroke: #93a1b1;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto; padding: 2rem 1.25rem 5rem; max-width: 60rem;
+  background: var(--bg); color: var(--fg);
+  font: 16px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+h1 { font-size: 1.9rem; line-height: 1.25; margin: 0 0 .4rem; }
+h2 { font-size: 1.4rem; margin: 2.6rem 0 .7rem; padding-bottom: .3rem; border-bottom: 1px solid var(--rule); }
+h3 { font-size: 1.12rem; margin: 1.9rem 0 .5rem; }
+h4 { font-size: 1rem; margin: 1.3rem 0 .4rem; color: var(--muted); }
+p, li { margin: .55rem 0; }
+a { color: var(--accent); }
+code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .88em; background: var(--code-bg); padding: .12em .34em; border-radius: 4px;
+}
+pre {
+  background: var(--code-bg); color: var(--code-fg); border: 1px solid var(--rule);
+  border-radius: 6px; padding: .85rem 1rem; overflow-x: auto; line-height: 1.5;
+}
+pre code { background: none; padding: 0; font-size: .84em; }
+.kw { color: var(--kw); }
+.str { color: var(--str); }
+.com { color: var(--com); font-style: italic; }
+table { border-collapse: collapse; width: 100%; margin: 1rem 0; font-size: .92em; }
+th, td { border: 1px solid var(--rule); padding: .4rem .6rem; text-align: left; vertical-align: top; }
+th { background: var(--code-bg); font-weight: 600; }
+.note, .finding {
+  border-left: 4px solid var(--warn-rule); background: var(--warn-bg);
+  padding: .7rem 1rem; margin: 1.1rem 0; border-radius: 0 6px 6px 0;
+}
+.good { border-left: 4px solid var(--ok-rule); background: var(--ok-bg); padding: .7rem 1rem; margin: 1.1rem 0; border-radius: 0 6px 6px 0; }
+.toc { border: 1px solid var(--rule); border-radius: 6px; padding: .6rem 1.2rem; background: var(--code-bg); }
+.toc ol { margin: .4rem 0; padding-left: 1.3rem; }
+.toc li { margin: .2rem 0; }
+figure { margin: 1.4rem 0; }
+figcaption { color: var(--muted); font-size: .9em; margin-top: .5rem; }
+svg { width: 100%; height: auto; display: block; }
+.svgbox { fill: var(--svg-fill); stroke: var(--svg-stroke); stroke-width: 1.2; }
+.svgok { fill: var(--svg-fill2); stroke: var(--svg-stroke); stroke-width: 1.2; }
+.svgbad { fill: var(--svg-fill3); stroke: var(--svg-stroke); stroke-width: 1.2; }
+.svgtext { fill: var(--fg); font: 12px ui-monospace, Menlo, Consolas, monospace; }
+.svgtextsm { fill: var(--muted); font: 10.5px ui-monospace, Menlo, Consolas, monospace; }
+.svgline { stroke: var(--svg-stroke); stroke-width: 1.3; fill: none; }
+.lead { color: var(--muted); font-size: 1.02rem; }
+</style>
+</head>
+<body>
+
+<h1>Varied input formats for the remaining VLM processors</h1>
+<p class="lead">SGLang upstream issue 6483 &mdash; branch <code>feat/issue-6483-vlm-input-formats</code></p>
+
+<nav class="toc" aria-label="Table of contents">
+<ol>
+<li><a href="#summary">Summary</a></li>
+<li><a href="#background">Background</a></li>
+<li><a href="#root-cause">Root cause / motivation</a></li>
+<li><a href="#before">Code walkthrough &mdash; before</a></li>
+<li><a href="#after">Code walkthrough &mdash; after</a></li>
+<li><a href="#flowcharts">Flowcharts</a></li>
+<li><a href="#classification">Per-processor classification</a></li>
+<li><a href="#security">Security findings</a></li>
+<li><a href="#contract">Behavioural contract</a></li>
+<li><a href="#testing">Testing and verification</a></li>
+<li><a href="#risk">Risk, blast radius and rollback</a></li>
+<li><a href="#references">References</a></li>
+</ol>
+</nav>
+
+<h2 id="summary">Summary</h2>
+<p>Issue 6483 asks for the remaining per-model vision-language processors to accept every input
+format the common path already handles. This branch starts with an audit of all 66 processor entry
+points under <code>python/sglang/srt/multimodal/processors/</code>, then fixes the four places where
+a processor resolves media or detects a preprocessed input itself instead of delegating to the
+shared code. Three of those four are models named on the issue's checklist (Phi-4-multimodal,
+InternVL, MiniCPM); the fourth, Inkling2, is the only processor in the tree that fetched client URLs
+with <code>urllib.request.urlopen</code> and read client paths with
+<code>Path(...).read_bytes()</code>, outside SGLang's media policy.</p>
+
+<table>
+<tr><th>Field</th><th>Value</th></tr>
+<tr><td>Issue</td><td>[Feature] Support varied input formats for remaining VLM</td></tr>
+<tr><td>Upstream link</td><td><a href="https://github.com/sgl-project/sglang/issues/6483">sgl-project/sglang#6483</a> (parent: <a href="https://github.com/sgl-project/sglang/issues/5964">#5964</a>)</td></tr>
+<tr><td>Branch</td><td><code>feat/issue-6483-vlm-input-formats</code></td></tr>
+<tr><td>Type</td><td>Fix</td></tr>
+<tr><td>Affected modules</td><td><code>srt/multimodal/inkling2/{image_processing,processor}.py</code>, <code>srt/multimodal/processors/{internvl,minicpm,phi4mm}.py</code>, <code>srt/models/phi4mm.py</code></td></tr>
+</table>
+
+<h2 id="background">Background</h2>
+
+<h3>What a multimodal request carries</h3>
+<p>A request to a vision-language model carries media alongside text. SGLang accepts three shapes,
+documented in <code>docs/docs/advanced_features/vlm_query.mdx</code>:</p>
+<ol>
+<li><strong>Raw content</strong> &mdash; the bytes of an image, video or audio clip, named in one of
+several ways: an <code>http(s)</code> URL, a <code>data:</code> URI, a <code>file://</code> URI, a
+local filesystem path, raw <code>bytes</code>, a <code>PIL.Image</code>, or an
+<code>ImageData</code> wrapper.</li>
+<li><strong>Processor output</strong> &mdash; the dict a Hugging Face processor returns
+(<code>pixel_values</code>, <code>image_grid_thw</code>, &hellip;), tagged with
+<code>format: "processor_output"</code>. The caller ran the preprocessing.</li>
+<li><strong>Precomputed embedding</strong> &mdash; the rows the vision tower would have produced,
+tagged with <code>format: "precomputed_embedding"</code> and carried in <code>feature</code>. The
+caller ran the vision tower too, so the server skips it.</li>
+</ol>
+<p><code>MultimodalInputFormat</code> in <code>python/sglang/srt/multimodal/modality.py</code> names
+the three: <code>NORMAL</code>, <code>PROCESSOR_OUTPUT</code>,
+<code>PRECOMPUTED_EMBEDDING</code>.</p>
+
+<h3>What a data URI is</h3>
+<p>A data URI inlines a file into a URL instead of pointing at one. It looks like:</p>
+<pre><code>data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACkAAAAnCAIAAAD...</code></pre>
+<p>The part before the comma is the media type plus the encoding; the part after is the file's bytes
+in base64, an encoding that writes three bytes as four characters from <code>A-Za-z0-9+/</code>.
+Clients use it so a request is self-contained: no second fetch, no shared filesystem. It matters here
+because a data URI is a <code>str</code>, like a URL and like a path, so each processor that inspects
+strings itself has to get the discrimination right &mdash; and some did not. A bare base64 payload
+with no <code>data:</code> prefix is also accepted by the common path, and it is the case most often
+missed, because base64 of a JPEG begins with <code>/9j/</code>, so it starts with the same
+<code>/</code> as an absolute path.</p>
+
+<h3>Where format handling lives today</h3>
+<p>One function resolves raw content for every model:
+<code>media_io.get_image_bytes</code> at
+<code>python/sglang/srt/multimodal/media_io.py:1085</code>, reached from
+<code>media_io.load_image</code> (<code>:1042</code>), which in turn is reached from
+<code>MultimodalProcessorMixin._load_single_item</code>
+(<code>python/sglang/srt/multimodal/multimodal_processor_mixin.py:331</code>). A processor gets there
+by calling <code>BaseMultimodalProcessor.load_mm_data</code>
+(<code>python/sglang/srt/multimodal/processors/base_processor.py:994</code>) or
+<code>fast_load_mm_data</code> (<code>:1074</code>).</p>
+<p><code>get_image_bytes</code> accepts exactly these forms, in this order:</p>
+<pre><code><span class="kw">def</span> get_image_bytes(image_file: Union[str, bytes]) -&gt; bytes:
+    <span class="str">"""Normalize various image inputs into raw bytes."""</span>
+    <span class="kw">if</span> isinstance(image_file, bytes):
+        charge_media_buffer(image_file)
+        <span class="kw">return</span> image_file
+    <span class="kw">if</span> image_file.startswith((<span class="str">"http://"</span>, <span class="str">"https://"</span>)):
+        timeout = media_url_timeout(3)
+        <span class="kw">return</span> download_remote_media(image_file, timeout=timeout)
+    <span class="kw">if</span> image_file.startswith(<span class="str">"file://"</span>):
+        <span class="kw">return</span> read_local_media_file(unquote(urlparse(image_file).path))
+    <span class="com"># Raw base64 JPEG also starts with "/" ("/9j/..."), so only existing paths</span>
+    <span class="com"># take the path branch.</span>
+    <span class="kw">if</span> image_file.startswith(<span class="str">"/"</span>) <span class="kw">and</span> is_local_media_path(image_file):
+        <span class="kw">return</span> read_local_media_file(image_file)
+    <span class="kw">if</span> isinstance(image_file, str) <span class="kw">and</span> image_file.startswith(<span class="str">"data:"</span>):
+        _, encoded = image_file.split(<span class="str">","</span>, 1)
+        <span class="kw">return</span> _decode_bare_base64(encoded)
+    <span class="kw">if</span> isinstance(image_file, str):
+        <span class="kw">return</span> _decode_bare_base64(image_file)
+    <span class="kw">raise</span> NotImplementedError(<span class="str">f"Invalid image: {image_file}"</span>)</code></pre>
+<p><code>load_image</code> adds <code>PIL.Image</code> and <code>ImageData</code> on top.
+<code>load_video</code> and <code>load_audio</code> cover the same string forms for their
+modalities.</p>
+<p>One function detects the two preprocessed formats:
+<code>MultimodalProcessorMixin._get_preprocessed_input_format</code>
+(<code>multimodal_processor_mixin.py:408</code>), wrapped by
+<code>_is_preprocessed_input</code> (<code>:430</code>). It accepts six spellings of the
+<code>format</code> field &mdash; for each of the two formats: the
+<code>MultimodalInputFormat</code> member, its <code>.name</code>
+(<code>"PROCESSOR_OUTPUT"</code>), and the lower-case string
+(<code>"processor_output"</code>).</p>
+<p>One function turns all three formats into scheduler items:
+<code>BaseMultimodalProcessor.process_and_combine_mm_data</code>
+(<code>base_processor.py:1486</code>). It splits the loaded items into dicts and non-dicts, sends the
+non-dicts to the Hugging Face processor, and routes each dict by
+<code>_get_preprocessed_input_format</code>.</p>
+
+<h3>The two halves of per-model support</h3>
+<p>Format support is not only a processor concern. A precomputed embedding reaches the scheduler as a
+<code>MultimodalDataItem</code> whose <code>format</code> is <code>PRECOMPUTED_EMBEDDING</code> and
+whose <code>feature</code> holds the caller's rows. The model's <code>get_image_feature</code> /
+<code>get_audio_feature</code> then has to return those rows instead of running its encoder on them.
+Models that already do this use one of two idioms:</p>
+<ul>
+<li>an explicit format check, as in <code>python/sglang/srt/models/minicpmv.py:850</code>:
+<code>if items and items[0].format == MultimodalInputFormat.PRECOMPUTED_EMBEDDING:</code></li>
+<li>a shape heuristic, as in <code>python/sglang/srt/models/kimi_vl.py</code> and
+<code>qwen2_5_vl.py</code>:
+<code>pixel_values.dim() == 2 and pixel_values.shape[-1] == hidden_size</code></li>
+</ul>
+<p>So &ldquo;this model supports precomputed embeddings&rdquo; means both the processor routes the dict
+and the model returns its rows unchanged.</p>
+
+<h3>The media policy a bespoke loader skips</h3>
+<p><code>media_io</code> enforces a process-wide policy, configured once by
+<code>configure_media_url_security</code> (<code>media_io.py:136</code>) from the server arguments in
+<code>python/sglang/srt/arg_groups/fields/mm.py</code>:</p>
+<table>
+<tr><th>Control</th><th>Flag</th><th>Default</th></tr>
+<tr><td>Hostname allowlist for client URLs</td><td><code>--allowed-media-domains</code></td><td>unset (any public host)</td></tr>
+<tr><td>Fetching private, loopback, link-local and cloud-metadata addresses</td><td><code>--allow-private-media-hosts</code></td><td>off</td></tr>
+<tr><td>Naming local files at all</td><td><code>--allow-local-media-files</code> / <code>--no-allow-local-media-files</code></td><td>on</td></tr>
+<tr><td>Restricting local files to directories</td><td><code>--allowed-local-media-paths</code></td><td>unset</td></tr>
+<tr><td>Per-download size cap</td><td><code>--media-url-max-file-size-mb</code></td><td>64</td></tr>
+<tr><td>Per-download deadline</td><td><code>--media-url-timeout</code></td><td>unset</td></tr>
+</table>
+<div class="note">
+<p>A client-supplied URL is a server-side request forgery (SSRF) vector: an unauthenticated client
+picks the address the server connects to, and can aim it at <code>169.254.169.254</code> or at an
+internal service. A client-supplied path is a local file disclosure vector: the client picks which
+file the server reads and embeds in a prompt.</p>
+</div>
+<p><code>approved_media_addresses</code> (<code>media_io.py:265</code>) resolves the host and rejects
+every non-public address by default; <code>_open_local_media_file</code>
+(<code>media_io.py:647</code>) refuses when local files are off, checks the directory allowlist
+against the canonical real path, walks that path with <code>O_NOFOLLOW</code> so a replaced component
+cannot redirect the read, rejects anything that is not a regular file, and applies the size cap. None
+of that applies to a processor that opens the file itself.</p>
+
+<h2 id="root-cause">Root cause / motivation</h2>
+<p>The issue is a tracking list:</p>
+<blockquote>
+<p>Currently SGL has supported varied format inputs for some of VLMs. We should support all remaining
+VLM and add tests (Parent issue: #5964)</p>
+<p>[x] QwenVL, [x] Gemma, [x] KimiVL &mdash; [ ] Phi4mm, [ ] internvl, [ ] mllama4, [ ] pixtral,
+[ ] deepseek_vl_v2, [ ] minicpm, [ ] janus_pro</p>
+</blockquote>
+<p>Part of that list is stale. InternVL was done by #19127 and MiniCPM by #19614, both after the issue
+was filed. Pixtral, Llama 4, DeepSeek-VL2 and Janus-Pro reach
+<code>process_and_combine_mm_data</code>, so their processors already route all three formats. What
+remains is narrower and more specific than the checklist suggests, and the audit below pins it
+down.</p>
+<p>The audit found four real defects, all of the same shape:
+<strong>a processor doing for itself what one shared function already does for every
+model.</strong></p>
+<ol>
+<li><code>InternVLProcessor._has_special_format</code> (<code>internvl.py:256</code> on
+<code>main</code>) and <code>MiniCPMMultimodalProcessor._has_special_format</code>
+(<code>minicpm.py:40</code> on <code>main</code>) re-implement <code>_is_preprocessed_input</code>
+and match only two of the six spellings the shared detector accepts. A request that sends
+<code>format=MultimodalInputFormat.PRECOMPUTED_EMBEDDING</code> &mdash; the natural spelling from the
+offline Engine, where the enum is importable &mdash; falls through to the raw-media branch and the
+dict reaches dynamic tiling.</li>
+<li><code>Phi4MMMultimodalProcessor</code> wraps every loaded clip in a
+<code>(waveform, sample_rate)</code> tuple, including a preprocessed dict that
+<code>_load_single_item</code> deliberately passed through.
+<code>process_and_combine_mm_data</code> routes by <code>isinstance(item, dict)</code>, so a
+tuple-wrapped dict is classified as raw audio and handed to the Hugging Face processor. The same
+mistake also makes <code>_inputs_are_preprocessed</code> (<code>base_processor.py:1750</code>) return
+False, which opens a CUDA context for a request that needs no GPU.</li>
+<li><code>Phi4MMForCausalLM.get_image_feature</code> / <code>get_audio_feature</code> have no encoder
+bypass, so even a correctly routed precomputed embedding would be fed through the vision encoder or
+the audio embedding layer.</li>
+<li><code>Inkling2ImageProcessor._load_image_bytes</code> resolves URLs and paths itself, outside the
+media policy. This is the security finding; see <a href="#security">Security findings</a>.</li>
+</ol>
+
+<h2 id="before">Code walkthrough &mdash; before</h2>
+
+<h3><code>python/sglang/srt/multimodal/inkling2/image_processing.py:37</code> (on <code>main</code>)</h3>
+<pre><code><span class="kw">def</span> _load_image_bytes(image: bytes | str | os.PathLike | Image.Image) -&gt; bytes:
+    <span class="kw">if</span> isinstance(image, (bytes, bytearray, memoryview)):
+        <span class="kw">return</span> bytes(image)
+    <span class="kw">if</span> isinstance(image, Image.Image):
+        buffer = io.BytesIO()
+        mode = <span class="str">"RGBA"</span> <span class="kw">if</span> image.has_transparency_data <span class="kw">else</span> <span class="str">"RGB"</span>
+        <span class="kw">with</span> image.convert(mode) <span class="kw">as</span> pixels:
+            pixels.save(buffer, format=<span class="str">"PNG"</span>)
+        <span class="kw">return</span> buffer.getvalue()
+    <span class="kw">if</span> isinstance(image, os.PathLike):
+        <span class="kw">return</span> Path(image).read_bytes()            <span class="com"># (1) ungated filesystem read</span>
+    <span class="kw">if</span> <span class="kw">not</span> isinstance(image, str):
+        <span class="kw">raise</span> TypeError(<span class="str">"Expected image bytes, a PIL image, a path, or an image URL"</span>)
+    <span class="kw">if</span> image.startswith(<span class="str">"data:"</span>):
+        header, separator, payload = image.partition(<span class="str">","</span>)
+        <span class="kw">if</span> <span class="kw">not</span> separator <span class="kw">or</span> <span class="str">";base64"</span> <span class="kw">not in</span> header:
+            <span class="kw">raise</span> ValueError(<span class="str">"Expected a base64 data URI"</span>)
+        <span class="kw">return</span> base64.b64decode(payload, validate=True)   <span class="com"># (2) no byte budget</span>
+    <span class="kw">if</span> image.startswith((<span class="str">"http://"</span>, <span class="str">"https://"</span>)):
+        <span class="kw">with</span> urlopen(image, timeout=30) <span class="kw">as</span> response:      <span class="com"># (3) no SSRF policy</span>
+            <span class="kw">return</span> response.read()
+    <span class="kw">if</span> <span class="str">"://"</span> <span class="kw">in</span> image <span class="kw">and</span> <span class="kw">not</span> image.startswith(<span class="str">"file://"</span>):
+        <span class="kw">raise</span> ValueError(<span class="str">"Unsupported image URL scheme"</span>)
+    <span class="kw">return</span> Path(image.removeprefix(<span class="str">"file://"</span>)).read_bytes()  <span class="com"># (4) ungated read</span></code></pre>
+<p>Lines (1) and (4) read whatever path the client named. They do not consult
+<code>--allow-local-media-files</code>, do not check <code>--allowed-local-media-paths</code>, do not
+walk the path with <code>O_NOFOLLOW</code>, do not verify the target is a regular file, and do not
+apply the size cap. Line (3) is the only <code>urllib.request.urlopen</code> call on client data
+anywhere under <code>python/sglang/srt/multimodal/</code>; it bypasses the private-address check, the
+domain allowlist, the five-redirect cap, the streaming size cap and
+<code>--media-url-timeout</code>. Line (2) decodes base64 without charging the request's media byte
+budget, which <code>media_io._decode_bare_base64</code> does through <code>charge_base64</code>.</p>
+<p>The fall-through at the end also means a <strong>bare base64 payload is treated as a
+filename</strong>: the common path accepts it, Inkling2 tried to open it.</p>
+
+<h3><code>python/sglang/srt/multimodal/inkling2/processor.py:33</code> (on <code>main</code>)</h3>
+<pre><code><span class="kw">def</span> _resolve_image(image):
+    <span class="kw">if</span> isinstance(image, Mapping):
+        image = image[<span class="str">"url"</span>]
+    <span class="kw">elif</span> isinstance(image, ImageData):
+        image = image.url
+    <span class="kw">if</span> isinstance(image, str) <span class="kw">and</span> image.startswith((<span class="str">"http://"</span>, <span class="str">"https://"</span>)):
+        <span class="kw">return</span> download_remote_media(image, timeout=30)
+    <span class="kw">return</span> image</code></pre>
+<p>This one does use the guarded downloader, but with a hard-coded 30-second timeout, so
+<code>--media-url-timeout</code> has no effect on this model. It also leaves every
+non-<code>http(s)</code> string for <code>_load_image_bytes</code> above to resolve.</p>
+
+<h3><code>python/sglang/srt/multimodal/processors/internvl.py:256</code> (on <code>main</code>)</h3>
+<pre><code>    <span class="kw">@staticmethod</span>
+    <span class="kw">def</span> _has_special_format(image_data, video_data):
+        <span class="str">"""Check if any input items use processor_output or precomputed_embedding format."""</span>
+        <span class="kw">for</span> data <span class="kw">in</span> list(image_data <span class="kw">or</span> []) + list(video_data <span class="kw">or</span> []):
+            <span class="kw">if</span> isinstance(data, dict) <span class="kw">and</span> data.get(<span class="str">"format"</span>) <span class="kw">in</span> (
+                <span class="str">"processor_output"</span>,
+                <span class="str">"precomputed_embedding"</span>,
+            ):
+                <span class="kw">return</span> True
+        <span class="kw">return</span> False</code></pre>
+<p>Compare the shared detector it duplicates, <code>multimodal_processor_mixin.py:408</code>:</p>
+<pre><code>    <span class="kw">@staticmethod</span>
+    <span class="kw">def</span> _get_preprocessed_input_format(data):
+        <span class="kw">if</span> <span class="kw">not</span> isinstance(data, dict):
+            <span class="kw">return</span> None
+        data_format = data.get(<span class="str">"format"</span>)
+        <span class="kw">if</span> isinstance(data_format, MultimodalInputFormat):
+            <span class="kw">return</span> data_format
+        <span class="kw">if</span> data_format <span class="kw">in</span> (
+            MultimodalInputFormat.PROCESSOR_OUTPUT.name,
+            <span class="str">"processor_output"</span>,
+        ):
+            <span class="kw">return</span> MultimodalInputFormat.PROCESSOR_OUTPUT
+        <span class="kw">if</span> data_format <span class="kw">in</span> (
+            MultimodalInputFormat.PRECOMPUTED_EMBEDDING.name,
+            <span class="str">"precomputed_embedding"</span>,
+        ):
+            <span class="kw">return</span> MultimodalInputFormat.PRECOMPUTED_EMBEDDING
+        <span class="kw">return</span> None</code></pre>
+<p>The local copy misses the enum member and the <code>.name</code> spelling. The downstream code that
+actually builds the item &mdash; <code>process_and_combine_mm_data</code> &mdash; uses the shared
+detector, so the two disagree: InternVL sends the request down the raw branch, and if it ever got past
+tiling the base class would still treat the dict as preprocessed.</p>
+<p><code>minicpm.py:40</code> carries the same ten lines with <code>audio_data</code> in place of
+<code>video_data</code>, and <code>minicpm.py:76</code> narrows further to one spelling:
+<code>if d.get("format") == "processor_output":</code></p>
+
+<h3><code>python/sglang/srt/multimodal/processors/phi4mm.py:85</code> (on <code>main</code>)</h3>
+<pre><code>        <span class="kw">if</span> base_output.audios <span class="kw">is not</span> None:
+            <span class="com"># hugging-face microsoft/Phi-4-multimodal-instruct's processing_phi4mm.py file requires the audio input to be tuple of (audio, sample_rate)</span>
+            <span class="com"># ref: https://huggingface.co/microsoft/Phi-4-multimodal-instruct/blob/main/processing_phi4mm.py</span>
+            base_output.audios = [
+                (audio, self.AUDIO_SAMPLE_RATE) <span class="kw">for</span> audio <span class="kw">in</span> base_output.audios
+            ]</code></pre>
+<p><code>base_output.audios</code> is a list, so the <code>is not None</code> guard is always true and
+is not the problem. The problem is that the comprehension wraps every element.
+<code>_load_single_item</code> returns a preprocessed dict untouched by design
+(<code>multimodal_processor_mixin.py:349</code>), and <code>process_and_combine_mm_data</code>
+classifies by <code>isinstance(item, dict)</code> (<code>base_processor.py:1516</code>), so after the
+wrap a preprocessed clip is no longer recognisable.</p>
+
+<h3><code>python/sglang/srt/models/phi4mm.py:409</code> and <code>:426</code> (on <code>main</code>)</h3>
+<pre><code>    <span class="kw">def</span> get_image_feature(self, items: List[MultimodalDataItem]) -&gt; torch.Tensor:
+        dtype = next(self.vision_encoder.parameters()).dtype
+        pixel_values = torch.cat([item.feature <span class="kw">for</span> item <span class="kw">in</span> items], dim=0).type(dtype)
+        ...
+        image_embeds = self.vision_encoder(pixel_values, image_sizes, image_attention_mask)</code></pre>
+<p>Both getters run their encoder unconditionally. A <code>PRECOMPUTED_EMBEDDING</code> item carries
+language-model-space rows in <code>feature</code> and no <code>image_sizes</code> or
+<code>audio_attention_mask</code>, so today it fails inside the getter.</p>
+
+<h2 id="after">Code walkthrough &mdash; after</h2>
+
+<h3><code>python/sglang/srt/multimodal/inkling2/image_processing.py:37</code></h3>
+<pre><code><span class="kw">def</span> _load_image_bytes(image: bytes | str | os.PathLike | Image.Image) -&gt; bytes:
+    <span class="str">"""Normalize one image input to the encoded bytes this model preprocesses.
+
+    Only a PIL image is re-encoded here. Every other form -- raw bytes, an
+    http(s) URL, a ``file://`` URI, a local path, a ``data:`` URI, bare base64 --
+    goes to the shared ``get_image_bytes``, so Inkling2 resolves client media
+    under the same policy as every other model: a remote fetch runs through the
+    guarded downloader (private-address and domain checks, redirect and size
+    caps, ``--media-url-timeout``), a local path honours
+    ``--allow-local-media-files`` and ``--allowed-local-media-paths``, and every
+    byte is charged to the request's media budget.
+    """</span>
+    <span class="kw">if</span> isinstance(image, (bytearray, memoryview)):
+        image = bytes(image)
+    <span class="kw">elif</span> isinstance(image, Image.Image):
+        buffer = io.BytesIO()
+        mode = <span class="str">"RGBA"</span> <span class="kw">if</span> image.has_transparency_data <span class="kw">else</span> <span class="str">"RGB"</span>
+        <span class="kw">with</span> image.convert(mode) <span class="kw">as</span> pixels:
+            pixels.save(buffer, format=<span class="str">"PNG"</span>)
+        <span class="kw">return</span> buffer.getvalue()
+    <span class="kw">elif</span> isinstance(image, os.PathLike):
+        image = os.fsdecode(image)
+    <span class="kw">if</span> <span class="kw">not</span> isinstance(image, (bytes, str)):
+        <span class="kw">raise</span> TypeError(<span class="str">"Expected image bytes, a PIL image, a path, or an image URL"</span>)
+    <span class="kw">return</span> get_image_bytes(image)</code></pre>
+<p>Why this shape rather than adding a gate to each branch:</p>
+<ul>
+<li><strong>One call replaces five branches.</strong> Deleting the branches is what keeps this model in
+step with the policy from now on. A gate added per branch would have to be re-added the next time
+<code>media_io</code> grows a control.</li>
+<li><strong>PIL stays local.</strong> <code>get_image_bytes</code> takes <code>str | bytes</code>;
+re-encoding a PIL image to PNG is this model's own choice of container (Inkling2 preprocesses from
+encoded bytes, not from a decoded array), so that branch stays.</li>
+<li><strong><code>os.fsdecode</code>, not <code>os.fspath</code>.</strong> <code>fspath</code> can
+return <code>bytes</code> for a bytes-path, which <code>get_image_bytes</code> would then read as
+image content. <code>fsdecode</code> always yields a <code>str</code>, so a path object follows the
+path rules.</li>
+<li><strong><code>bytearray</code>/<code>memoryview</code> normalize first</strong>, because
+<code>get_image_bytes</code> checks <code>isinstance(..., bytes)</code> exactly.</li>
+</ul>
+<p>Behaviour this changes beyond the gates: a bare base64 payload now decodes instead of being opened
+as a file; a percent-encoded <code>file://</code> URI is now unquoted; a relative path is now rejected
+(the common path only takes absolute paths that exist, to keep base64 unambiguous); and
+<code>data:</code> URIs without <code>;base64</code> are now decoded as literal text rather than
+refused, matching <code>get_image_bytes</code>.</p>
+
+<h3><code>python/sglang/srt/multimodal/inkling2/processor.py:33</code></h3>
+<pre><code><span class="kw">def</span> _resolve_image(image):
+    <span class="str">"""Unwrap the request's media container down to the item the loader takes.
+
+    The URL itself is resolved by ``Inkling2ImageProcessor``, which delegates to
+    the shared ``get_image_bytes``; resolving it a second time here would apply a
+    hard-coded timeout instead of the operator's ``--media-url-timeout``.
+    """</span>
+    <span class="kw">if</span> isinstance(image, Mapping):
+        <span class="kw">return</span> image[<span class="str">"url"</span>]
+    <span class="kw">if</span> isinstance(image, ImageData):
+        <span class="kw">return</span> image.url
+    <span class="kw">return</span> image</code></pre>
+<p>The function keeps only the part the shared loader cannot do: unwrapping the request's
+<code>ImageData</code>/<code>{"url": ...}</code> container. The download moves to
+<code>get_image_bytes</code>, which reads the configured timeout.</p>
+
+<h3><code>python/sglang/srt/multimodal/processors/internvl.py:345</code></h3>
+<p>The ten-line <code>_has_special_format</code> is deleted; the call site asks the shared detector
+directly, the same way <code>qwen_vl.py:1198</code> and <code>cosmos3_edge.py:668</code> already
+do:</p>
+<pre><code>        <span class="com"># Handle processor_output and precomputed_embedding formats. The shared</span>
+        <span class="com"># detector decides, so every spelling the common path accepts -- the</span>
+        <span class="com"># MultimodalInputFormat member and its name as well as the lower-case</span>
+        <span class="com"># string the offline Engine examples use -- reaches this branch.</span>
+        <span class="kw">if</span> isinstance(input_text, list) <span class="kw">or</span> any(
+            self._is_preprocessed_input(item)
+            <span class="kw">for</span> item <span class="kw">in</span> [*(image_data <span class="kw">or</span> []), *(video_data <span class="kw">or</span> [])]
+        ):</code></pre>
+<p>Inlining rather than rewriting the helper is deliberate: a per-model helper whose whole body is
+<code>any(self._is_preprocessed_input(...))</code> is the thing that drifted in the first place, and
+<code>any(...)</code> at the call site is the idiom the rest of the tree uses.</p>
+
+<h3><code>python/sglang/srt/multimodal/processors/minicpm.py:66</code> and <code>:175</code></h3>
+<p>The same deletion, plus the narrow check inside the key-rename block becomes the shared one:</p>
+<pre><code>                <span class="kw">if</span> (
+                    self._get_preprocessed_input_format(d)
+                    <span class="kw">is</span> MultimodalInputFormat.PROCESSOR_OUTPUT
+                ):</code></pre>
+<p>This matters for correctness, not only tidiness: that block renames the Hugging Face processor's
+<code>tgt_sizes</code> to the <code>tgt_size</code> the base class maps, and flattens the nested batch
+dimension. Skipping it for a request that spelled the format as the enum would produce an item the
+model cannot read.</p>
+
+<h3><code>python/sglang/srt/multimodal/processors/phi4mm.py:85</code></h3>
+<pre><code>        <span class="com"># hugging-face microsoft/Phi-4-multimodal-instruct's processing_phi4mm.py file requires the audio input to be tuple of (audio, sample_rate)</span>
+        <span class="com"># ref: https://huggingface.co/microsoft/Phi-4-multimodal-instruct/blob/main/processing_phi4mm.py</span>
+        <span class="com"># A clip supplied as a processor output or a precomputed embedding</span>
+        <span class="com"># reaches us as the dict the shared loader passes through untouched, and</span>
+        <span class="com"># has to stay one: process_and_combine_mm_data sends dict items to the</span>
+        <span class="com"># preprocessed branch and everything else to the HF processor, so a</span>
+        <span class="com"># tuple-wrapped dict would arrive at that processor as raw audio.</span>
+        base_output.audios = [
+            (
+                (audio, self.AUDIO_SAMPLE_RATE)
+                <span class="kw">if</span> <span class="kw">not</span> self._is_preprocessed_input(audio)
+                <span class="kw">else</span> audio
+            )
+            <span class="kw">for</span> audio <span class="kw">in</span> base_output.audios <span class="kw">or</span> []
+        ]</code></pre>
+<p>The raw-audio case stays the leading branch, so reading the code top to bottom still shows the
+common behaviour first. The <code>or []</code> replaces the ineffective <code>is not None</code>
+guard.</p>
+
+<h3><code>python/sglang/srt/models/phi4mm.py:536</code></h3>
+<pre><code><span class="kw">def</span> _caller_embeddings(items: List[MultimodalDataItem]) -&gt; Optional[torch.Tensor]:
+    <span class="str">"""The caller's own embeddings, when the request sent those instead of media.
+
+    ``process_and_combine_mm_data`` marks such an item PRECOMPUTED_EMBEDDING and
+    leaves the tensor in ``feature``. Those rows are already in language-model
+    space, so the vision or audio encoder must not run on them. Checking the
+    first item is enough: ``validate_mm_data`` admits a precomputed item only as
+    the sole item of its modality.
+    """</span>
+    <span class="kw">if</span> <span class="kw">not</span> items <span class="kw">or</span> items[0].format <span class="kw">is not</span> MultimodalInputFormat.PRECOMPUTED_EMBEDDING:
+        <span class="kw">return</span> None
+    <span class="kw">return</span> torch.cat([item.feature <span class="kw">for</span> item <span class="kw">in</span> items])</code></pre>
+<p>Both getters now start with:</p>
+<pre><code>        precomputed = _caller_embeddings(items)
+        <span class="kw">if</span> precomputed <span class="kw">is not</span> None:
+            <span class="kw">return</span> precomputed.type(dtype)</code></pre>
+<p>Why the explicit format check and not the shape heuristic Qwen-VL and Kimi-VL use: the heuristic
+(<code>dim() == 2 and shape[-1] == hidden_size</code>) can misfire when a model's patch dimension
+happens to equal its hidden size, and Phi-4 has two modalities with different feature ranks.
+<code>items[0].format</code> is what the processor actually set. The guard is placed first because it
+is a guard clause: the branch is unreachable for raw media, so it cannot change the encoder path.</p>
+<p>One helper serves both getters rather than two copies of the check. It is a module-level utility,
+placed at the bottom of the file per the contribution guide's &ldquo;core data structures at the top,
+utilities at the bottom&rdquo;.</p>
+
+<h2 id="flowcharts">Flowcharts</h2>
+
+<figure>
+<svg viewBox="0 0 900 1010" role="img" aria-labelledby="fc1t fc1d">
+<title id="fc1t">A media item from the request body to the vision tower</title>
+<desc id="fc1d">A vertical flow: the request body is validated, loaded by load_mm_data and
+_load_single_item, split by the shared preprocessed-format detector into a pass-through dict branch
+and a raw branch, where get_image_bytes recognises bytes, http URLs, file URIs, absolute paths, data
+URIs and bare base64; both branches meet again in process_and_combine_mm_data, which builds scheduler
+items, and the model's feature getter makes the final decision whether the encoder runs.</desc>
+<defs>
+<marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+<path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"></path>
+</marker>
+</defs>
+<g color="#7a8694">
+
+<rect class="svgbox" x="300" y="10" width="300" height="42" rx="5"></rect>
+<text class="svgtext" x="450" y="28" text-anchor="middle">HTTP request body</text>
+<text class="svgtextsm" x="450" y="43" text-anchor="middle">image_url / image_data / audio_data</text>
+<line class="svgline" x1="450" y1="52" x2="450" y2="76" marker-end="url(#a1)"></line>
+
+<rect class="svgbox" x="280" y="78" width="340" height="42" rx="5"></rect>
+<text class="svgtext" x="450" y="96" text-anchor="middle">validate_mm_data</text>
+<text class="svgtextsm" x="450" y="111" text-anchor="middle">mixin:505 — one preprocessed item per modality</text>
+<line class="svgline" x1="450" y1="120" x2="450" y2="144" marker-end="url(#a1)"></line>
+
+<rect class="svgbox" x="280" y="146" width="340" height="42" rx="5"></rect>
+<text class="svgtext" x="450" y="164" text-anchor="middle">load_mm_data / fast_load_mm_data</text>
+<text class="svgtextsm" x="450" y="179" text-anchor="middle">base_processor.py:994 / :1074</text>
+<line class="svgline" x1="450" y1="188" x2="450" y2="212" marker-end="url(#a1)"></line>
+
+<rect class="svgbox" x="280" y="214" width="340" height="42" rx="5"></rect>
+<text class="svgtext" x="450" y="232" text-anchor="middle">_load_single_item</text>
+<text class="svgtextsm" x="450" y="247" text-anchor="middle">multimodal_processor_mixin.py:331</text>
+<line class="svgline" x1="450" y1="256" x2="450" y2="282" marker-end="url(#a1)"></line>
+
+<rect class="svgok" x="265" y="284" width="370" height="46" rx="5"></rect>
+<text class="svgtext" x="450" y="303" text-anchor="middle">_is_preprocessed_input — mixin:430</text>
+<text class="svgtextsm" x="450" y="320" text-anchor="middle">dict with a recognised format field?</text>
+
+<line class="svgline" x1="265" y1="307" x2="150" y2="307" marker-end="url(#a1)"></line>
+<text class="svgtextsm" x="207" y="300" text-anchor="middle">yes</text>
+<rect class="svgok" x="10" y="286" width="140" height="44" rx="5"></rect>
+<text class="svgtextsm" x="80" y="304" text-anchor="middle">pass the dict</text>
+<text class="svgtextsm" x="80" y="319" text-anchor="middle">through untouched</text>
+
+<line class="svgline" x1="450" y1="330" x2="450" y2="356" marker-end="url(#a1)"></line>
+<text class="svgtextsm" x="478" y="348" text-anchor="middle">no</text>
+
+<rect class="svgbox" x="300" y="358" width="300" height="42" rx="5"></rect>
+<text class="svgtext" x="450" y="376" text-anchor="middle">load_image / load_video / load_audio</text>
+<text class="svgtextsm" x="450" y="391" text-anchor="middle">media_io.py:1042 / :1152 / :743</text>
+<line class="svgline" x1="450" y1="400" x2="450" y2="424" marker-end="url(#a1)"></line>
+
+<rect class="svgok" x="300" y="426" width="300" height="42" rx="5"></rect>
+<text class="svgtext" x="450" y="444" text-anchor="middle">get_image_bytes</text>
+<text class="svgtextsm" x="450" y="459" text-anchor="middle">media_io.py:1085 — the only raw-format switch</text>
+
+<line class="svgline" x1="450" y1="468" x2="450" y2="486"></line>
+<line class="svgline" x1="70" y1="486" x2="830" y2="486"></line>
+<line class="svgline" x1="70" y1="486" x2="70" y2="508" marker-end="url(#a1)"></line>
+<line class="svgline" x1="222" y1="486" x2="222" y2="508" marker-end="url(#a1)"></line>
+<line class="svgline" x1="374" y1="486" x2="374" y2="508" marker-end="url(#a1)"></line>
+<line class="svgline" x1="526" y1="486" x2="526" y2="508" marker-end="url(#a1)"></line>
+<line class="svgline" x1="678" y1="486" x2="678" y2="508" marker-end="url(#a1)"></line>
+<line class="svgline" x1="830" y1="486" x2="830" y2="508" marker-end="url(#a1)"></line>
+
+<rect class="svgbox" x="12" y="510" width="116" height="56" rx="5"></rect>
+<text class="svgtextsm" x="70" y="530" text-anchor="middle">bytes</text>
+<text class="svgtextsm" x="70" y="545" text-anchor="middle">charge_media</text>
+<text class="svgtextsm" x="70" y="558" text-anchor="middle">_buffer</text>
+
+<rect class="svgbad" x="164" y="510" width="116" height="56" rx="5"></rect>
+<text class="svgtextsm" x="222" y="530" text-anchor="middle">http(s)://</text>
+<text class="svgtextsm" x="222" y="545" text-anchor="middle">download_remote</text>
+<text class="svgtextsm" x="222" y="558" text-anchor="middle">_media — policy</text>
+
+<rect class="svgbad" x="316" y="510" width="116" height="56" rx="5"></rect>
+<text class="svgtextsm" x="374" y="530" text-anchor="middle">file://</text>
+<text class="svgtextsm" x="374" y="545" text-anchor="middle">read_local_media</text>
+<text class="svgtextsm" x="374" y="558" text-anchor="middle">_file — policy</text>
+
+<rect class="svgbad" x="468" y="510" width="116" height="56" rx="5"></rect>
+<text class="svgtextsm" x="526" y="530" text-anchor="middle">absolute path</text>
+<text class="svgtextsm" x="526" y="545" text-anchor="middle">read_local_media</text>
+<text class="svgtextsm" x="526" y="558" text-anchor="middle">_file — policy</text>
+
+<rect class="svgbox" x="620" y="510" width="116" height="56" rx="5"></rect>
+<text class="svgtextsm" x="678" y="530" text-anchor="middle">data: URI</text>
+<text class="svgtextsm" x="678" y="545" text-anchor="middle">_decode_bare</text>
+<text class="svgtextsm" x="678" y="558" text-anchor="middle">_base64 — budget</text>
+
+<rect class="svgbox" x="772" y="510" width="116" height="56" rx="5"></rect>
+<text class="svgtextsm" x="830" y="530" text-anchor="middle">bare base64</text>
+<text class="svgtextsm" x="830" y="545" text-anchor="middle">_decode_bare</text>
+<text class="svgtextsm" x="830" y="558" text-anchor="middle">_base64 — budget</text>
+
+<line class="svgline" x1="70" y1="566" x2="70" y2="586"></line>
+<line class="svgline" x1="222" y1="566" x2="222" y2="586"></line>
+<line class="svgline" x1="374" y1="566" x2="374" y2="586"></line>
+<line class="svgline" x1="526" y1="566" x2="526" y2="586"></line>
+<line class="svgline" x1="678" y1="566" x2="678" y2="586"></line>
+<line class="svgline" x1="830" y1="566" x2="830" y2="586"></line>
+<line class="svgline" x1="70" y1="586" x2="830" y2="586"></line>
+<line class="svgline" x1="450" y1="586" x2="450" y2="610" marker-end="url(#a1)"></line>
+
+<rect class="svgbox" x="290" y="612" width="320" height="42" rx="5"></rect>
+<text class="svgtext" x="450" y="630" text-anchor="middle">_load_image: GPU JPEG or PIL decode</text>
+<text class="svgtextsm" x="450" y="645" text-anchor="middle">EXIF orientation applied</text>
+<line class="svgline" x1="450" y1="654" x2="450" y2="680" marker-end="url(#a1)"></line>
+
+<line class="svgline" x1="80" y1="330" x2="80" y2="668" ></line>
+<line class="svgline" x1="80" y1="668" x2="290" y2="668"></line>
+<line class="svgline" x1="290" y1="668" x2="290" y2="680" marker-end="url(#a1)"></line>
+
+<rect class="svgok" x="255" y="682" width="390" height="46" rx="5"></rect>
+<text class="svgtext" x="450" y="701" text-anchor="middle">process_and_combine_mm_data</text>
+<text class="svgtextsm" x="450" y="718" text-anchor="middle">base_processor.py:1486 — routes by isinstance(item, dict)</text>
+
+<line class="svgline" x1="450" y1="728" x2="450" y2="744"></line>
+<line class="svgline" x1="150" y1="744" x2="750" y2="744"></line>
+<line class="svgline" x1="150" y1="744" x2="150" y2="766" marker-end="url(#a1)"></line>
+<line class="svgline" x1="450" y1="744" x2="450" y2="766" marker-end="url(#a1)"></line>
+<line class="svgline" x1="750" y1="744" x2="750" y2="766" marker-end="url(#a1)"></line>
+
+<rect class="svgbox" x="40" y="768" width="220" height="56" rx="5"></rect>
+<text class="svgtextsm" x="150" y="788" text-anchor="middle">not a dict</text>
+<text class="svgtextsm" x="150" y="803" text-anchor="middle">Hugging Face processor</text>
+<text class="svgtextsm" x="150" y="817" text-anchor="middle">item(format=NORMAL)</text>
+
+<rect class="svgbox" x="340" y="768" width="220" height="56" rx="5"></rect>
+<text class="svgtextsm" x="450" y="788" text-anchor="middle">PROCESSOR_OUTPUT</text>
+<text class="svgtextsm" x="450" y="803" text-anchor="middle">collect_mm_items_from</text>
+<text class="svgtextsm" x="450" y="817" text-anchor="middle">_processor_output</text>
+
+<rect class="svgbox" x="640" y="768" width="220" height="56" rx="5"></rect>
+<text class="svgtextsm" x="750" y="788" text-anchor="middle">PRECOMPUTED_EMBEDDING</text>
+<text class="svgtextsm" x="750" y="803" text-anchor="middle">item(feature = caller rows,</text>
+<text class="svgtextsm" x="750" y="817" text-anchor="middle">format = that member)</text>
+
+<line class="svgline" x1="150" y1="824" x2="150" y2="846"></line>
+<line class="svgline" x1="450" y1="824" x2="450" y2="846"></line>
+<line class="svgline" x1="750" y1="824" x2="750" y2="846"></line>
+<line class="svgline" x1="150" y1="846" x2="750" y2="846"></line>
+<line class="svgline" x1="450" y1="846" x2="450" y2="868" marker-end="url(#a1)"></line>
+
+<rect class="svgbox" x="290" y="870" width="320" height="42" rx="5"></rect>
+<text class="svgtext" x="450" y="888" text-anchor="middle">scheduler: get_embedding_and_mask</text>
+<text class="svgtextsm" x="450" y="903" text-anchor="middle">mm_schedule.py:1288</text>
+<line class="svgline" x1="450" y1="912" x2="450" y2="934" marker-end="url(#a1)"></line>
+
+<rect class="svgok" x="250" y="936" width="400" height="44" rx="5"></rect>
+<text class="svgtext" x="450" y="955" text-anchor="middle">model get_image_feature / get_audio_feature</text>
+<text class="svgtextsm" x="450" y="971" text-anchor="middle">bypasses the encoder on PRECOMPUTED_EMBEDDING?</text>
+
+<line class="svgline" x1="250" y1="958" x2="160" y2="958" marker-end="url(#a1)"></line>
+<text class="svgtextsm" x="205" y="951" text-anchor="middle">yes</text>
+<rect class="svgbox" x="20" y="938" width="140" height="40" rx="5"></rect>
+<text class="svgtextsm" x="90" y="963" text-anchor="middle">rows used as-is</text>
+
+<line class="svgline" x1="650" y1="958" x2="740" y2="958" marker-end="url(#a1)"></line>
+<text class="svgtextsm" x="695" y="951" text-anchor="middle">no</text>
+<rect class="svgbad" x="740" y="938" width="150" height="40" rx="5"></rect>
+<text class="svgtextsm" x="815" y="963" text-anchor="middle">encoder runs anyway</text>
+
+</g>
+</svg>
+<figcaption><strong>Figure 1.</strong> A media item from the request body to the vision tower.
+Policy-bearing branches are shaded; shared decision points are outlined.</figcaption>
+</figure>
+
+<p>Reading it: every raw form is recognised in exactly one place, <code>get_image_bytes</code>, and the
+policy checks hang off three of its branches &mdash; the remote fetch and the two local-file reads. The
+preprocessed formats are recognised in exactly one other place,
+<code>_is_preprocessed_input</code>, which <code>_load_single_item</code> consults so the dict
+survives loading, and which <code>process_and_combine_mm_data</code> consults again to build the item.
+The last decision, at the bottom, is the model's: a precomputed embedding only skips the encoder if
+<code>get_image_feature</code> or <code>get_audio_feature</code> returns it unchanged. A processor that
+resolves strings itself replaces the whole middle of this diagram with its own code, and loses
+whichever branches it did not reproduce.</p>
+
+<figure>
+<svg viewBox="0 0 900 470" role="img" aria-labelledby="fc2t fc2d">
+<title id="fc2t">Inkling2's image loader before and after</title>
+<desc id="fc2d">Side by side. On the left, the previous implementation tests the string five times and
+reaches base64 decoding without a byte budget, urlopen without any host policy, and two filesystem
+reads without the local-file policy, with bare base64 falling into the filesystem branch. On the
+right, a single call to the shared get_image_bytes covers all of those forms with the policy
+applied.</desc>
+<defs>
+<marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+<path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"></path>
+</marker>
+</defs>
+<g color="#7a8694">
+
+<text class="svgtext" x="200" y="20" text-anchor="middle">BEFORE — inkling2/image_processing.py:37 resolves media itself</text>
+<rect class="svgbox" x="120" y="32" width="160" height="34" rx="5"></rect>
+<text class="svgtextsm" x="200" y="53" text-anchor="middle">client image string</text>
+<line class="svgline" x1="200" y1="66" x2="200" y2="86" marker-end="url(#a2)"></line>
+
+<rect class="svgbox" x="110" y="88" width="180" height="30" rx="5"></rect>
+<text class="svgtextsm" x="200" y="107" text-anchor="middle">startswith "data:" ?</text>
+<line class="svgline" x1="290" y1="103" x2="340" y2="103" marker-end="url(#a2)"></line>
+<rect class="svgbad" x="340" y="86" width="150" height="34" rx="5"></rect>
+<text class="svgtextsm" x="415" y="101" text-anchor="middle">base64.b64decode</text>
+<text class="svgtextsm" x="415" y="114" text-anchor="middle">no byte budget</text>
+<line class="svgline" x1="200" y1="118" x2="200" y2="138" marker-end="url(#a2)"></line>
+
+<rect class="svgbox" x="110" y="140" width="180" height="30" rx="5"></rect>
+<text class="svgtextsm" x="200" y="159" text-anchor="middle">startswith "http(s)" ?</text>
+<line class="svgline" x1="290" y1="155" x2="340" y2="155" marker-end="url(#a2)"></line>
+<rect class="svgbad" x="340" y="138" width="150" height="34" rx="5"></rect>
+<text class="svgtextsm" x="415" y="153" text-anchor="middle">urlopen(timeout=30)</text>
+<text class="svgtextsm" x="415" y="166" text-anchor="middle">no host check, no caps</text>
+<line class="svgline" x1="200" y1="170" x2="200" y2="190" marker-end="url(#a2)"></line>
+
+<rect class="svgbox" x="110" y="192" width="180" height="30" rx="5"></rect>
+<text class="svgtextsm" x="200" y="211" text-anchor="middle">another URL scheme ?</text>
+<line class="svgline" x1="290" y1="207" x2="340" y2="207" marker-end="url(#a2)"></line>
+<rect class="svgbox" x="340" y="190" width="150" height="34" rx="5"></rect>
+<text class="svgtextsm" x="415" y="211" text-anchor="middle">ValueError</text>
+<line class="svgline" x1="200" y1="222" x2="200" y2="242" marker-end="url(#a2)"></line>
+
+<rect class="svgbad" x="90" y="244" width="220" height="48" rx="5"></rect>
+<text class="svgtextsm" x="200" y="263" text-anchor="middle">Path(...).read_bytes()</text>
+<text class="svgtextsm" x="200" y="277" text-anchor="middle">no local-file policy,</text>
+<text class="svgtextsm" x="200" y="289" text-anchor="middle">no size cap, follows symlinks</text>
+<line class="svgline" x1="310" y1="268" x2="360" y2="268" marker-end="url(#a2)"></line>
+<rect class="svgbad" x="360" y="248" width="150" height="40" rx="5"></rect>
+<text class="svgtextsm" x="435" y="265" text-anchor="middle">bare base64 lands here</text>
+<text class="svgtextsm" x="435" y="279" text-anchor="middle">OSError: name too long</text>
+
+<line class="svgline" x1="540" y1="230" x2="620" y2="230" marker-end="url(#a2)" stroke-width="2.4"></line>
+<text class="svgtextsm" x="580" y="221" text-anchor="middle">delegate</text>
+
+<text class="svgtext" x="750" y="20" text-anchor="middle">AFTER — one call to the shared loader</text>
+<rect class="svgbox" x="670" y="32" width="160" height="34" rx="5"></rect>
+<text class="svgtextsm" x="750" y="53" text-anchor="middle">client image string</text>
+<line class="svgline" x1="750" y1="66" x2="750" y2="94" marker-end="url(#a2)"></line>
+
+<rect class="svgok" x="640" y="96" width="220" height="42" rx="5"></rect>
+<text class="svgtext" x="750" y="114" text-anchor="middle">get_image_bytes</text>
+<text class="svgtextsm" x="750" y="129" text-anchor="middle">media_io.py:1085</text>
+<line class="svgline" x1="750" y1="138" x2="750" y2="166" marker-end="url(#a2)"></line>
+
+<rect class="svgok" x="620" y="168" width="260" height="48" rx="5"></rect>
+<text class="svgtextsm" x="750" y="187" text-anchor="middle">http(s): download_remote_media</text>
+<text class="svgtextsm" x="750" y="201" text-anchor="middle">host, redirect, size and</text>
+<text class="svgtextsm" x="750" y="213" text-anchor="middle">timeout policy applied</text>
+<line class="svgline" x1="750" y1="216" x2="750" y2="236" marker-end="url(#a2)"></line>
+
+<rect class="svgok" x="620" y="238" width="260" height="48" rx="5"></rect>
+<text class="svgtextsm" x="750" y="257" text-anchor="middle">file:// and absolute paths:</text>
+<text class="svgtextsm" x="750" y="271" text-anchor="middle">read_local_media_file, allowlist,</text>
+<text class="svgtextsm" x="750" y="283" text-anchor="middle">O_NOFOLLOW walk, size cap</text>
+<line class="svgline" x1="750" y1="286" x2="750" y2="306" marker-end="url(#a2)"></line>
+
+<rect class="svgok" x="620" y="308" width="260" height="48" rx="5"></rect>
+<text class="svgtextsm" x="750" y="327" text-anchor="middle">data: URI and bare base64:</text>
+<text class="svgtextsm" x="750" y="341" text-anchor="middle">_decode_bare_base64,</text>
+<text class="svgtextsm" x="750" y="353" text-anchor="middle">validated and charged to the budget</text>
+
+<rect class="svgbox" x="120" y="400" width="660" height="46" rx="5"></rect>
+<text class="svgtextsm" x="450" y="419" text-anchor="middle">unchanged on both sides: a PIL image is re-encoded to PNG locally, because Inkling2</text>
+<text class="svgtextsm" x="450" y="434" text-anchor="middle">preprocesses from encoded bytes and has to pick a container for an already-decoded image</text>
+
+</g>
+</svg>
+<figcaption><strong>Figure 2.</strong> Inkling2's image loader before and after. Shaded boxes on the
+left are the calls that reached the network or the filesystem with no policy in between.</figcaption>
+</figure>
+
+<p>Reading it: the left side is five string tests, three of which reach the filesystem or the network
+with no policy in between, and one dead end where a bare base64 payload is opened as a filename. The
+right side is one call. The PIL branch, at the bottom, is unchanged on both sides &mdash; it is the
+only part of this function that is genuinely model-specific.</p>
+
+<h2 id="classification">Per-processor classification</h2>
+<p>All 66 entry points (classes with a <code>models</code> attribute) under
+<code>python/sglang/srt/multimodal/processors/</code>, plus the Inkling2 processor module.</p>
+<p><strong>Raw formats</strong> &mdash; where the URL / path / base64 / bytes / PIL discrimination
+happens:</p>
+<ul>
+<li><code>shared</code> &mdash; through <code>load_mm_data</code> &rarr;
+<code>_load_single_item</code> &rarr; <code>media_io</code>.</li>
+<li><code>direct</code> &mdash; calls a <code>media_io</code> function itself, so the same policy
+applies but the base class does not see the item.</li>
+<li><code>own</code> &mdash; resolves the string in model code.</li>
+</ul>
+<p><strong>Preprocessed formats</strong> &mdash; how <code>processor_output</code> and
+<code>precomputed_embedding</code> are handled:</p>
+<ul>
+<li><code>base</code> &mdash; <code>process_and_combine_mm_data</code> routes the dict.</li>
+<li><code>base + guard</code> &mdash; the same, plus an explicit
+<code>_is_preprocessed_input</code> or <code>_all_mm_data_is_preprocessed</code> check in the
+processor.</li>
+<li><code>own assembly</code> &mdash; the processor builds <code>MultimodalDataItem</code>s itself, so
+a preprocessed dict reaches model preprocessing instead.</li>
+<li><code>rejected</code> &mdash; the processor or loader raises a client error.</li>
+</ul>
+
+<table>
+<tr><th>Processor file</th><th>Raw formats</th><th>Preprocessed formats</th><th>Notes</th></tr>
+<tr><td><code>bailing_mm.py</code></td><td>own</td><td>base</td><td>Security finding 2: the raw URL goes to the checkpoint's <code>process_vision_info</code></td></tr>
+<tr><td><code>clip.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>cohere2_vision.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>cosmos3_edge.py</code></td><td>shared</td><td>base + guard</td><td>Refuses mixing raw and preprocessed in one request</td></tr>
+<tr><td><code>deepseek_ocr.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>deepseek_v41.py</code></td><td>shared</td><td>own assembly</td><td>Follow-up: patchifies <code>base.images</code> per placeholder</td></tr>
+<tr><td><code>deepseek_vl_v2.py</code></td><td>shared</td><td>base</td><td>Follow-up: model has no encoder bypass (<code>models/deepseek_vl2.py:274</code>)</td></tr>
+<tr><td><code>diffusion_gemma.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>dots_note_omni.py</code></td><td>shared</td><td>own assembly</td><td>Follow-up</td></tr>
+<tr><td><code>dots_vlm.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>embedding_gemma2.py</code></td><td>shared</td><td>base</td><td>Audio override falls back to <code>media_io.load_audio</code></td></tr>
+<tr><td><code>ernie45_vl.py</code></td><td>shared</td><td>base</td><td>Resize guarded by <code>isinstance(..., Image.Image)</code></td></tr>
+<tr><td><code>gemma3.py</code></td><td>shared</td><td>base</td><td>Done by #6136; model short-circuits on shape</td></tr>
+<tr><td><code>gemma3n.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>gemma4.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>gemma4_unified.py</code></td><td>shared</td><td>base</td><td>Inherits <code>Gemma4SGLangProcessor</code></td></tr>
+<tr><td><code>glm4v.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>glm_image.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>glmasr.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>hy_v4_vl.py</code></td><td>shared</td><td>base + guard</td><td>Rejects precomputed embeddings by design</td></tr>
+<tr><td><code>inkling.py</code></td><td>own</td><td>own assembly</td><td>Follow-up: gated loaders, but <code>data:</code> skips the byte budget and bare base64 is unsupported</td></tr>
+<tr><td><code>inkling2.py</code></td><td><strong>shared (this branch)</strong></td><td>own assembly</td><td>Security finding 1, fixed</td></tr>
+<tr><td><code>interns1pro.py</code></td><td>shared</td><td>base</td><td>Inherits <code>QwenVLImageProcessor</code></td></tr>
+<tr><td><code>internvl.py</code></td><td>shared</td><td><strong>base + guard (fixed)</strong></td><td>Was: private detector matching 2 of 6 spellings</td></tr>
+<tr><td><code>janus_pro.py</code></td><td>shared</td><td>base</td><td>Follow-up: model has no encoder bypass (<code>models/deepseek_janus_pro.py:1751</code>)</td></tr>
+<tr><td><code>kimi_k25.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>kimi_k3.py</code></td><td>shared</td><td>base + guard</td><td></td></tr>
+<tr><td><code>kimi_vl.py</code></td><td>shared</td><td>base</td><td>Done by #6599; model short-circuits on shape</td></tr>
+<tr><td><code>lfm2_vl.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>lfm3_audio.py</code></td><td>shared</td><td>own assembly</td><td>Follow-up: <code>_expand_audio</code> over <code>base.audios</code></td></tr>
+<tr><td><code>lfm3_omni.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>lfm3_vl.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>lightonocr.py</code></td><td>shared</td><td>base</td><td>Delegates to <code>PixtralProcessor</code>, then remaps offsets</td></tr>
+<tr><td><code>llava.py</code></td><td>direct</td><td>own assembly</td><td>Follow-up: uses <code>get_image_bytes</code>/<code>load_image</code>, own CPU pool</td></tr>
+<tr><td><code>locate_anything.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>midashenglm.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>mimo_v2.py</code></td><td>shared</td><td>own assembly</td><td>Follow-up; <code>MiMoProcessor.fetch_image</code> duplicates the loader but is unreachable in serving</td></tr>
+<tr><td><code>mimo_v2_asr.py</code></td><td>shared</td><td>own assembly</td><td>Follow-up</td></tr>
+<tr><td><code>minicpm.py</code></td><td>shared</td><td><strong>base + guard (fixed)</strong></td><td>Was: private detector; key rename also matched one spelling</td></tr>
+<tr><td><code>minicpmv4_6.py</code></td><td>shared</td><td>own assembly</td><td>Follow-up</td></tr>
+<tr><td><code>minicpmv4_7.py</code></td><td>shared</td><td>own assembly</td><td>Inherits <code>MiniCPMV4_6MultimodalProcessor</code></td></tr>
+<tr><td><code>minimax_m3_vl.py</code></td><td>shared</td><td>base</td><td>Resize guarded; &ldquo;precomputed inputs keep their own processing&rdquo;</td></tr>
+<tr><td><code>mlama.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>mllama4.py</code></td><td>shared</td><td>base</td><td>Follow-up: model has no encoder bypass (<code>models/mllama4.py:556</code>)</td></tr>
+<tr><td><code>moss_vl.py</code></td><td>shared, direct for video</td><td>own assembly</td><td>Justified: the HF video processor needs a filesystem path, so video is written to a temp file through the gated loaders</td></tr>
+<tr><td><code>muse_glimmer.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>muse_spark_omni.py</code></td><td>shared</td><td>own assembly + guard</td><td>Follow-up</td></tr>
+<tr><td><code>nano_nemotron_vl.py</code></td><td>shared</td><td>own assembly + guard</td><td>Follow-up</td></tr>
+<tr><td><code>nemotron35_reranker.py</code></td><td>shared</td><td>base</td><td>Inherits <code>PixtralProcessor</code></td></tr>
+<tr><td><code>nemotron_parse.py</code></td><td>shared</td><td>own assembly</td><td>Follow-up</td></tr>
+<tr><td><code>nemotron_shortcut.py</code></td><td>shared</td><td>base</td><td>Inherits <code>PixtralProcessor</code></td></tr>
+<tr><td><code>nvila.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>paddleocr_vlm.py</code></td><td>shared</td><td>base</td><td>Inherits <code>QwenVLImageProcessor</code></td></tr>
+<tr><td><code>phi4mm.py</code></td><td>shared</td><td><strong>base (fixed)</strong></td><td>Was: tuple-wrapped every clip, hiding preprocessed audio</td></tr>
+<tr><td><code>pixtral.py</code></td><td>shared</td><td>base + guard</td><td>Follow-up: model has no encoder bypass (<code>models/pixtral.py:246</code>)</td></tr>
+<tr><td><code>points_v15_chat.py</code></td><td>shared</td><td>base</td><td>Inherits <code>QwenVLImageProcessor</code></td></tr>
+<tr><td><code>qwen3_asr.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>qwen_audio.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>qwen_vl.py</code></td><td>shared</td><td>base + guard</td><td>Reference implementation from #6136</td></tr>
+<tr><td><code>sarashina2_vision.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>step3_vl.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>transformers_auto.py</code></td><td>shared, direct</td><td>base</td><td><code>_load_images</code> calls <code>media_io.load_image</code></td></tr>
+<tr><td><code>unlimited_ocr.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>unlimited_ocr_v2.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>voxtral.py</code></td><td>shared</td><td>base</td><td></td></tr>
+<tr><td><code>whisper.py</code></td><td>direct</td><td>rejected</td><td><code>load_audio</code> raises <code>ValueError</code> on a dict, which is a clean 400</td></tr>
+</table>
+
+<p>Helper modules in the same directory, for completeness: <code>base_processor.py</code>,
+<code>executor.py</code>, <code>hash_executor.py</code>, <code>processor_config.py</code>,
+<code>gemma4_validation.py</code>, <code>kimi_common.py</code> (a <code>_load_single_item</code>
+override that delegates to <code>super()</code>), <code>mimo_audio.py</code> (an audio pipeline shared
+by <code>mimo_v2</code> and <code>mimo_v2_asr</code>; it re-implements <code>load_audio</code>'s string
+dispatch but uses the gated <code>download_remote_media</code> and
+<code>local_media_decoder_source</code>), and <code>minimax_m31_media.py</code> (Hugging Face-style
+image and video processors, not an entry point).</p>
+
+<h2 id="security">Security findings</h2>
+
+<h3>1. Inkling2 read client paths and fetched client URLs outside the policy (fixed)</h3>
+<div class="finding">
+<p><code>python/sglang/srt/multimodal/inkling2/image_processing.py:37</code> on <code>main</code>
+reached the filesystem with <code>Path(image.removeprefix("file://")).read_bytes()</code> and
+<code>Path(image).read_bytes()</code>, and the network with <code>urlopen(image, timeout=30)</code>.
+It is reachable from a request: <code>Inkling2MultimodalProcessor.assemble</code> &rarr;
+<code>image_processor.preprocess(...)</code> &rarr; <code>_encode</code> &rarr;
+<code>_load_image_bytes</code>, with <code>_resolve_image</code> only intercepting
+<code>http(s)</code>.</p>
+</div>
+<p>Stated precisely, because the severity depends on configuration:</p>
+<ul>
+<li>With default settings, <code>--allow-local-media-files</code> is on and
+<code>--allowed-local-media-paths</code> is unset, so the common path <em>also</em> reads an absolute
+path the client names. On a default server, Inkling2 was no more permissive than any other model for
+that case.</li>
+<li>The difference appears as soon as an operator hardens. Under
+<code>--no-allow-local-media-files</code> or <code>--allowed-local-media-paths /srv/media</code>, the
+common path refuses and Inkling2 still read the file. The same is true of the size cap
+(<code>--media-url-max-file-size-mb</code>), the regular-file check (a FIFO or a device node), and the
+<code>O_NOFOLLOW</code> canonical-path walk that stops a symlink swapped in under an allowlisted
+directory.</li>
+<li>The <code>urlopen</code> branch had no equivalent at all: no private-address check, so
+<code>http://169.254.169.254/...</code> and any internal service were reachable; no domain allowlist;
+no redirect cap; no streaming size cap; and a hard-coded timeout. In the current code path
+<code>_resolve_image</code> happened to intercept <code>http(s)</code> strings before they reached it,
+so the SSRF was latent rather than live &mdash; but <code>build_encoder_inputs</code>
+(<code>inkling2/processor.py:47</code>) calls <code>preprocess</code> without
+<code>_resolve_image</code>, and any future caller would have hit it.</li>
+</ul>
+<p>The fix routes all of it through <code>get_image_bytes</code>. The branch does <strong>not</strong>
+widen what the common path accepts; it narrows Inkling2 to what the common path already allows. In
+particular it does not add a local-path format anywhere, and it inherits the refusal when the operator
+turns local files off.</p>
+
+<h3>2. Ling-3.0-flash-VL hands the raw client URL to checkpoint code (reported, not fixed)</h3>
+<div class="finding">
+<p><code>python/sglang/srt/multimodal/processors/bailing_mm.py:215</code>:</p>
+<pre><code>        images, videos, audios = self._processor.process_vision_info(
+            conversations=[{<span class="str">"content"</span>: contents}]
+        )</code></pre>
+<p><code>contents</code> is built at <code>bailing_mm.py:200-214</code> from
+<code>self._request_url(item)</code>, which returns the client's URL string verbatim.
+<code>process_vision_info</code> is not in this repository &mdash; it comes from the checkpoint's
+remote processing code &mdash; so whatever it does to fetch those URLs is outside SGLang's media
+policy entirely: no private-address check, no domain allowlist, no redirect or size caps, no
+<code>--allow-local-media-files</code> gate, and no media byte budget. The common
+<code>qwen-vl-utils</code> implementation of that helper uses <code>requests.get(url)</code> for
+<code>http(s)</code> and <code>Image.open(path)</code> for everything else, which would make this a
+live SSRF and local-file-read path on a server that hardened the flags.</p>
+</div>
+<p>Not fixed here because the fix depends on what <code>process_vision_info</code> accepts in place of
+a URL, and that cannot be determined from this repository. The shape a fix should take: resolve each
+item through <code>load_mm_data</code> first and pass the decoded images and videos to the processor,
+as <code>transformers_auto.py:95</code> does, or &mdash; if the helper must do its own frame sampling
+&mdash; pre-resolve each URL to a <code>data:</code> URI through <code>get_image_bytes</code> so the
+policy runs before the checkpoint code sees anything.</p>
+
+<h3>3. Base64 decoded without the request byte budget (reported, not fixed)</h3>
+<p><code>media_io._decode_bare_base64</code> charges the decoded size against the request's
+<code>media_budget</code> (<code>media_budget.py:78</code>, cap <code>MAX_REQUEST_BYTES</code>). Four
+processors decode base64 themselves and charge nothing, so a request with several large data URIs can
+exceed the aggregate allowance:</p>
+<ul>
+<li><code>inkling.py:88</code> &mdash; <code>base64.b64decode(payload)</code>, also without
+<code>validate=True</code></li>
+<li><code>mimo_v2.py:490</code> and <code>mimo_v2.py:1445</code> &mdash;
+<code>base64.b64decode(...)</code></li>
+<li><code>mimo_audio.py:188</code> &mdash; <code>pybase64.b64decode(..., validate=True)</code></li>
+<li><code>moss_vl.py:458</code> &mdash; <code>pybase64.b64decode(encoded, validate=True)</code></li>
+</ul>
+<p>Each of these is a memory-pressure concern rather than a disclosure one, and each sits in a
+model-specific pipeline whose numerics this branch is not equipped to re-verify. Listed so the next
+person does not have to find them again.</p>
+
+<h3>What was checked and found clean</h3>
+<div class="good">
+<p>No processor opens a client-named path with a bare <code>open()</code> or
+<code>Path.read_bytes</code> any more. Every remaining filesystem read of client data goes through
+<code>read_local_media_file</code>, <code>local_media_decoder_source</code> or
+<code>check_local_media_file</code>, and every remaining remote fetch through
+<code>download_remote_media</code>. After this branch,
+<code>grep -rn "urlopen" python/sglang/srt/multimodal/</code> matches only a comment inside
+<code>media_io.py:321</code>.</p>
+</div>
+
+<h2 id="contract">Behavioural contract</h2>
+<p>What callers may rely on after this change:</p>
+<ul>
+<li>InternVL and MiniCPM accept all six spellings of the <code>format</code> field, the same set the
+offline Engine's own <code>MultimodalInputFormat</code> enum produces. The lower-case strings the
+documentation uses behave exactly as before.</li>
+<li>Phi-4-multimodal accepts an audio clip as a <code>processor_output</code> dict. It is handed to
+<code>collect_mm_items_from_processor_output</code> instead of to the Hugging Face processor, and a
+request made entirely of preprocessed media no longer selects a GPU during preprocessing.</li>
+<li>Phi-4-multimodal accepts a <code>precomputed_embedding</code> for image or audio: the caller's
+rows are returned from <code>get_image_feature</code> / <code>get_audio_feature</code> without the
+encoder running.</li>
+<li>Inkling2 accepts bare base64 (no <code>data:</code> prefix) and percent-encoded
+<code>file://</code> URIs, and refuses a local path whenever the common path refuses it.</li>
+</ul>
+<p>What callers may <strong>not</strong> rely on:</p>
+<ul>
+<li>Inkling2 no longer accepts a <strong>relative</strong> local path. The common path takes a local
+path only when it is absolute and exists, because a bare base64 JPEG also begins with
+<code>/</code>. Absolute paths are unaffected.</li>
+<li>Inkling2 no longer raises <code>ValueError("Unsupported image URL scheme")</code> for a string
+such as <code>ftp://host/chart.png</code>; it raises the shared loader's &ldquo;not valid
+base64&rdquo; error instead. Both are client errors.</li>
+<li><code>format</code> spellings outside the six the shared detector accepts remain unrecognised;
+this branch did not add any.</li>
+</ul>
+<p>Intentionally left unchanged:</p>
+<ul>
+<li>The set of formats the shared loader accepts. Widening the common path affects every model at
+once, and the audit found no gap there.</li>
+<li><code>hy_v4_vl.py</code>, which deliberately rejects precomputed embeddings, and
+<code>cosmos3_edge.py</code>, which deliberately rejects mixing raw and preprocessed media.</li>
+<li><code>moss_vl.py</code>'s video handling. Its Hugging Face video processor requires a filesystem
+path, so the processor writes the bytes the gated loaders returned to a temp file. The policy still
+runs; only the container differs.</li>
+<li><code>whisper.py</code>, which rejects preprocessed audio with a clean
+<code>ValueError</code>.</li>
+<li>The 14 processors marked <code>own assembly</code> above and the four models missing an encoder
+bypass. They are listed as follow-up with file and line references rather than changed here, because
+each needs the model's own preprocessing re-validated and none is a shared-loader bypass.</li>
+</ul>
+
+<h2 id="testing">Testing and verification</h2>
+
+<h3>What was run</h3>
+<pre><code>/workshop/tools/run-precommit.sh /workshop/work/6483 &lt;each changed file&gt;</code></pre>
+<p>Every hook passed: <code>isort</code>, <code>ruff</code>, <code>ruff-format</code>,
+<code>codespell</code>, <code>check-ast</code>, <code>validate registered test CI registries</code>,
+<code>reject new constructor bypasses (X.__new__) in tests</code>,
+<code>reject CI-registered tests inside the sglang package</code>,
+<code>reject importing a name through a module that only re-imports it</code>, and the rest.</p>
+<pre><code>/usr/bin/python3.13 -m compileall -q &lt;each changed .py&gt;</code></pre>
+<p>The audit itself was run with <code>ast</code>-level scripts over all 68 files in
+<code>python/sglang/srt/multimodal/processors/</code>, cross-checked by reading each
+<code>process_mm_data_async</code> body. The classification table above is the result.</p>
+
+<h3>What was not run, and why</h3>
+<div class="note">
+<p>The sandbox has no GPU, <code>sglang</code> is not installed, and the default interpreter is Python
+3.9 while the package needs 3.11 or newer. <strong>No test in this branch has been executed, and no
+server was launched.</strong> The two new test files were syntax-checked and statically reviewed
+against the code they drive, nothing more.</p>
+</div>
+<p>A reviewer with a CPU machine and the package installed should run:</p>
+<pre><code>pytest test/registered/unit/multimodal/test_inkling2_media_policy.py -v
+pytest test/registered/unit/multimodal/processors/test_preprocessed_input_formats.py -v</code></pre>
+<p>Neither test touches the network: the only image is built in memory with PIL, and the URL cases
+assert the <em>refusal</em> that the guarded downloader raises before it opens a socket.</p>
+<p>A reviewer with GPUs should additionally confirm the Phi-4-multimodal changes end to end, since
+<code>models/phi4mm.py</code> cannot be exercised here:</p>
+<pre><code>python3 -m sglang.launch_server --model-path microsoft/Phi-4-multimodal-instruct \
+    --trust-remote-code --port 30000
+<span class="com"># then, for each of raw audio, processor_output audio and precomputed_embedding</span>
+<span class="com"># audio, and the same three for images, per the recipes in</span>
+<span class="com"># docs/docs/advanced_features/vlm_query.mdx</span></code></pre>
+
+<h3>What the new tests cover</h3>
+<p><code>test/registered/unit/multimodal/test_inkling2_media_policy.py</code>:</p>
+<ul>
+<li>every accepted form of one in-memory PNG &mdash; <code>bytes</code>, <code>bytearray</code>,
+<code>memoryview</code>, <code>data:</code> URI, bare base64, absolute path, <code>file://</code> URI,
+<code>pathlib.Path</code> &mdash; resolves to the identical bytes, and
+<code>Inkling2ImageProcessor.preprocess</code> produces identical patches, grid and token counts for
+all of them plus a <code>PIL.Image</code>;</li>
+<li>a local file is refused under <code>--no-allow-local-media-files</code>, refused when outside
+<code>--allowed-local-media-paths</code>, and read when inside it;</li>
+<li><code>http://169.254.169.254/...</code> and <code>http://127.0.0.1:9/...</code> are refused with
+<code>ValueError</code>, which the old <code>urlopen</code> call could not have produced (it would
+have attempted the connection and raised <code>URLError</code>, an <code>OSError</code>);</li>
+<li>a URL outside <code>--allowed-media-domains</code> is refused.</li>
+</ul>
+<p><code>test/registered/unit/multimodal/processors/test_preprocessed_input_formats.py</code>:</p>
+<ul>
+<li>the shared detector recognises all six spellings and none of five raw forms;</li>
+<li>InternVL and MiniCPM route all six spellings to their preprocessed branch and all five raw forms
+to their raw branch;</li>
+<li>Phi-4-multimodal turns a <code>precomputed_embedding</code> audio dict into one
+<code>MultimodalDataItem</code> with <code>modality=AUDIO</code>,
+<code>format=PRECOMPUTED_EMBEDDING</code>, the caller's offsets and the caller's tensor, running the
+real <code>load_mm_data</code> and the real <code>process_and_combine_mm_data</code>;</li>
+<li>Phi-4-multimodal pairs a raw waveform with its sample rate and leaves a preprocessed dict a
+dict.</li>
+</ul>
+<p>The test doubles are subclasses with their own <code>__init__</code>, not
+<code>Class.__new__(Class)</code>, because
+<code>scripts/lint/check_test_constructor_bypass.py</code> rejects new constructor bypasses in
+tests.</p>
+
+<h2 id="risk">Risk, blast radius and rollback</h2>
+<p>Affected models: Inkling2 (image loading), InternVL, MiniCPM-V/O, Phi-4-multimodal. No other
+model's code path is touched. No kernel, backend, hardware path or server argument changes, so the
+change behaves identically on NVIDIA, AMD, NPU and CPU.</p>
+<p>Risks, honestly stated:</p>
+<ul>
+<li><strong>Inkling2 relative paths.</strong> If a deployment feeds Inkling2 relative local paths,
+those now fail. The audit found no in-tree caller that does; the one in-tree test
+(<code>test/registered/unit/models/test_inkling2.py:533</code>) uses a <code>data:</code> URI. A
+deployment that needs relative paths should pass absolute ones or <code>file://</code> URIs.</li>
+<li><strong>Inkling2 image bytes are now charged to the media budget.</strong> A request that
+previously squeaked past <code>MAX_REQUEST_BYTES</code> by sending Inkling2 images may now be refused.
+That is the intended behaviour of the budget.</li>
+<li><strong><code>models/phi4mm.py</code> is unverified.</strong> The new branch is unreachable for raw
+media (it is guarded on <code>items[0].format</code>), and the path it replaces fails today, so it
+cannot regress a working case. It has not been run on a GPU.</li>
+<li><strong>The new tests have never executed.</strong> A typo in a stub would show up as a red CI
+job, not as a wrong result in production.</li>
+</ul>
+<p>Rollback: revert the commit. The five source edits are independent of one another &mdash; reverting
+<code>models/phi4mm.py</code> alone leaves the processor fix in place (the request then reaches the
+encoder as it does on <code>main</code>), and reverting the Inkling2 change restores the previous
+loader without touching the other processors.</p>
+
+<h2 id="references">References</h2>
+<ul>
+<li>Upstream issue: <a href="https://github.com/sgl-project/sglang/issues/6483">sgl-project/sglang#6483</a></li>
+<li>Parent issue: <a href="https://github.com/sgl-project/sglang/issues/5964">sgl-project/sglang#5964</a></li>
+<li>Refactor the issue points at: <a href="https://github.com/sgl-project/sglang/pull/6659">#6659</a></li>
+<li>Reference implementations: <a href="https://github.com/sgl-project/sglang/pull/6136">#6136</a>
+(Qwen-VL, Gemma3), <a href="https://github.com/sgl-project/sglang/pull/6599">#6599</a> (Kimi-VL)</li>
+<li>Already landed for two checklist entries: #19127 (InternVL), #19614 (MiniCPM)</li>
+<li>Shared loader: <code>python/sglang/srt/multimodal/media_io.py</code></li>
+<li>Shared detector and item loading: <code>python/sglang/srt/multimodal/multimodal_processor_mixin.py</code></li>
+<li>Shared format routing: <code>python/sglang/srt/multimodal/processors/base_processor.py</code></li>
+<li>Byte budget: <code>python/sglang/srt/multimodal/media_budget.py</code></li>
+<li>Media security flags: <code>python/sglang/srt/arg_groups/fields/mm.py</code></li>
+<li>Format documentation: <code>docs/docs/advanced_features/vlm_query.mdx</code></li>
+<li>Test conventions: <code>test/registered/unit/README.md</code></li>
+<li>Repo skills consulted: <code>.agents/skills/write-sglang-test</code>,
+<code>.agents/skills/code-cleanup</code></li>
+</ul>
+
+</body>
+</html>

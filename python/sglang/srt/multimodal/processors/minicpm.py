@@ -5,7 +5,7 @@ import torch
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcessorOutput
 from sglang.srt.models.minicpmo import MiniCPMO
 from sglang.srt.models.minicpmv import MiniCPMV
-from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 from sglang.srt.multimodal.processors.base_processor import (
     BaseMultimodalProcessor,
     BaseMultiModalProcessorOutput,
@@ -37,17 +37,6 @@ class MiniCPMMultimodalProcessor(BaseMultimodalProcessor):
             image_token_id=self.im_token_id,
         ).build(_processor)
 
-    @staticmethod
-    def _has_special_format(image_data, audio_data):
-        """Check if any input items use processor_output or precomputed_embedding format."""
-        for data in list(image_data or []) + list(audio_data or []):
-            if isinstance(data, dict) and data.get("format") in (
-                "processor_output",
-                "precomputed_embedding",
-            ):
-                return True
-        return False
-
     async def _process_special_format(
         self, image_data, audio_data, input_text, request_obj, **kwargs
     ):
@@ -73,7 +62,10 @@ class MiniCPMMultimodalProcessor(BaseMultimodalProcessor):
                 d = dict(d)
                 if "tgt_sizes" in d and "tgt_size" not in d:
                     d["tgt_size"] = d.pop("tgt_sizes")
-                if d.get("format") == "processor_output":
+                if (
+                    self._get_preprocessed_input_format(d)
+                    is MultimodalInputFormat.PROCESSOR_OUTPUT
+                ):
                     pixel_values = d.get("pixel_values")
                     tgt_size = d.get("tgt_size")
                     if pixel_values is not None and tgt_size is not None:
@@ -176,8 +168,13 @@ class MiniCPMMultimodalProcessor(BaseMultimodalProcessor):
         request_obj,
         **kwargs,
     ):
-        if isinstance(input_text, list) or self._has_special_format(
-            image_data, audio_data
+        # The shared detector decides, so every spelling the common path accepts
+        # -- the MultimodalInputFormat member and its name as well as the
+        # lower-case string the offline Engine examples use -- reaches the
+        # preprocessed branch.
+        if isinstance(input_text, list) or any(
+            self._is_preprocessed_input(item)
+            for item in [*(image_data or []), *(audio_data or [])]
         ):
             return await self._process_special_format(
                 image_data=image_data,

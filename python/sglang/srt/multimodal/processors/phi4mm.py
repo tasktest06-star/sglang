@@ -82,12 +82,21 @@ class Phi4MMMultimodalProcessor(BaseMultimodalProcessor):
             audio_sample_rate=self.AUDIO_SAMPLE_RATE,
         )
 
-        if base_output.audios is not None:
-            # hugging-face microsoft/Phi-4-multimodal-instruct's processing_phi4mm.py file requires the audio input to be tuple of (audio, sample_rate)
-            # ref: https://huggingface.co/microsoft/Phi-4-multimodal-instruct/blob/main/processing_phi4mm.py
-            base_output.audios = [
-                (audio, self.AUDIO_SAMPLE_RATE) for audio in base_output.audios
-            ]
+        # hugging-face microsoft/Phi-4-multimodal-instruct's processing_phi4mm.py file requires the audio input to be tuple of (audio, sample_rate)
+        # ref: https://huggingface.co/microsoft/Phi-4-multimodal-instruct/blob/main/processing_phi4mm.py
+        # A clip supplied as a processor output or a precomputed embedding
+        # reaches us as the dict the shared loader passes through untouched, and
+        # has to stay one: process_and_combine_mm_data sends dict items to the
+        # preprocessed branch and everything else to the HF processor, so a
+        # tuple-wrapped dict would arrive at that processor as raw audio.
+        base_output.audios = [
+            (
+                (audio, self.AUDIO_SAMPLE_RATE)
+                if not self._is_preprocessed_input(audio)
+                else audio
+            )
+            for audio in base_output.audios or []
+        ]
 
         mm_items, input_ids, _ = await self.process_and_combine_mm_data_async(
             base_output, self.mm_tokens
