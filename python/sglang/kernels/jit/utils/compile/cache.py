@@ -322,7 +322,18 @@ def _normalize_text(text: str) -> str:
 
 
 def cache_root() -> pathlib.Path:
-    configured = envs.SGLANG_JIT_CACHE_DIR.get() or "~/.cache/sglang/jit"
+    """Where published builds live: ``SGLANG_JIT_CACHE_DIR``.
+
+    Unset, that resolves to ``{SGLANG_CACHE_DIR}/jit``, so moving
+    SGLANG_CACHE_DIR moves this cache along with the Triton, Inductor,
+    DeepGEMM and CuTe AOT ones rather than stranding builds under the old
+    root. An explicitly empty value counts as unset -- an EnvStr keeps ``""``
+    as a value, and ``pathlib.Path("")`` would scatter build directories
+    across whatever each process happened to chdir to.
+    """
+    configured = envs.SGLANG_JIT_CACHE_DIR.get()
+    if not configured:
+        configured = os.path.join(envs.SGLANG_CACHE_DIR.get(), "jit")
     return pathlib.Path(configured).expanduser()
 
 

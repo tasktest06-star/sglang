@@ -1739,9 +1739,10 @@ class Envs:
     # Everything here is a developer knob for working ON kernels -- building
     # them, inspecting what the compiler produced, and benchmarking them. Flags
     # that select a kernel in production live with their own feature instead.
-    # JIT kernel build cache. None = unset, resolving to ~/.cache/sglang/jit;
+    # JIT kernel build cache. Resolved lazily so it tracks SGLANG_CACHE_DIR, the
+    # one root an operator moves to relocate every compiled-kernel cache at once;
     # point it at a persistent mount to share builds across CI jobs.
-    SGLANG_JIT_CACHE_DIR = EnvStr(None)
+    SGLANG_JIT_CACHE_DIR = EnvStr(lambda: _default_cache_subdir("jit"))
     # The CUDA target of a JIT module whose load_jit names no cuda_arch_policy:
     # "specific" (the local GPU's arch-specific target, e.g. sm_103a) or
     # "family" (its family target, e.g. sm_100f: one build for 10.0 and 10.3).
