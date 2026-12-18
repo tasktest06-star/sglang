@@ -33,6 +33,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenIDOutput,
     CachedTokensDetails,
     DetokenizeReleaseReq,
+    LoadReport,
     RequestOutputStats,
     wrap_as_pickle,
 )
@@ -55,6 +56,7 @@ from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.utils.weight_versions import compute_weight_version_spans
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.load_snapshot import LoadSnapshot
     from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
         UocrSchedulerRuntime,
     )
@@ -105,8 +107,14 @@ class SchedulerOutputStreamer:
     uocr_runtime: Optional[UocrSchedulerRuntime] = None
     _test_stream_output_count: int = 0
     output_sink: OutputSink = field(init=False)
+    # The load piggybacked on every generation batch streamed from here, and
+    # whether anything refreshes it. None keeps the field off the payload: the
+    # feature is off, or no snapshot has been published yet.
+    load_report: Optional[LoadReport] = None
+    piggyback_load: bool = field(init=False)
 
     def __post_init__(self, skip_tokenizer_init: bool) -> None:
+        self.piggyback_load = envs.SGLANG_ENABLE_PIGGYBACK_LOAD_REPORT.get()
         if self.rust_server is not None:
             self.output_sink = OutputSink.RUST
         elif skip_tokenizer_init:
@@ -230,6 +238,21 @@ class SchedulerOutputStreamer:
             )
         return stats
 
+    def update_load_report(self, snapshot: Optional[LoadSnapshot]) -> None:
+        """Refresh the load piggybacked on the batches streamed from here.
+
+        The scheduler calls this with the snapshot it just published, so the
+        report is a projection of a value already computed for the
+        DP-balancing writer -- never a second walk of the queues, and never
+        per token. ``None`` means that publish was throttled, disabled, or
+        failed; the previous report then stays, which bounds the age of what
+        a batch carries by the publish interval instead of dropping the field
+        on every throttled step.
+        """
+        if not self.piggyback_load or snapshot is None:
+            return
+        self.load_report = snapshot.to_report()
+
     def stream_output(
         self,
         reqs: List[Req],
@@ -335,6 +358,7 @@ class SchedulerOutputStreamer:
         payload = acc.to_payload(
             dp_rank=get_parallel().dp_rank,
             is_idle_batch=is_idle_batch,
+            load=self.load_report,
         )
         if payload is not None:
             if self.output_sink is OutputSink.RUST:
@@ -885,7 +909,11 @@ class _GenerationStreamAccumulator:
                 )
 
     def to_payload(
-        self, *, dp_rank: int, is_idle_batch: bool
+        self,
+        *,
+        dp_rank: int,
+        is_idle_batch: bool,
+        load: Optional[LoadReport] = None,
     ) -> Optional[BatchTokenIDOutput]:
         if not (self.rids or is_idle_batch):
             return None
@@ -991,4 +1019,8 @@ class _GenerationStreamAccumulator:
                 else None
             ),
             dp_ranks=dp_ranks,
+            # Batch-level, not per row: the scheduler's load when it streamed
+            # this batch. None on the common path, which keeps the wire
+            # payload unchanged.
+            load=load,
         )

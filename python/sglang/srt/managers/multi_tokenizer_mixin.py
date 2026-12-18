@@ -266,6 +266,9 @@ _NOT_SPLIT_FIELDS = frozenset(
         "output_ids_flat",
         "output_ids_offsets",
         "pooled_hidden_states",
+        # Batch-level: one report describes the scheduler, not a row, so every
+        # group gets the same one (see io_struct.LoadReport).
+        "load",
     }
 )
 
@@ -292,6 +295,7 @@ def _handle_output_by_index(output, i):
         )
     else:
         split_fields.update(_extract_output_ids_by_indices(output, [i]))
+        split_fields["load"] = output.load
     return type(output)(
         rids=[output.rids[i]],
         placeholder_tokens_idx=None,
@@ -320,6 +324,7 @@ def _handle_output_by_indices(output: Any, indices: List[int]) -> Any:
         rids=[output.rids[index] for index in indices],
         placeholder_tokens_idx=None,
         placeholder_tokens_val=None,
+        load=output.load,
         **_extract_output_ids_by_indices(output, indices),
         **split_fields,
     )

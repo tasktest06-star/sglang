@@ -1014,7 +1014,9 @@ class Scheduler(
     def publish_load_snapshot(self, force: bool = False):
         """Returns the LoadSnapshot it published, or None when disabled,
         throttled, or failed — so co-located sinks (the router-facing load
-        publisher) can reuse it instead of walking the queues again."""
+        publisher) can reuse it instead of walking the queues again. The
+        piggyback sink is handed it here rather than at each call site: it has
+        no throttle of its own, it just carries the newest published value."""
         writer = self.load_snapshot_writer
         if writer is None:
             return None
@@ -1026,6 +1028,7 @@ class Scheduler(
         try:
             load = self.load_inquirer.get_loads()
             writer.write(load)
+            self.output_streamer.update_load_report(load)
             return load
         except Exception as e:
             logger.warning("load snapshot publish failed: %s", e)
