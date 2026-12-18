@@ -466,26 +466,12 @@ If higher serving performance is required and a certain degree of accuracy loss 
 
 ## Nemotron 3.5 Parse
 
-See the [Nemotron 3.5 Parse cookbook](/cookbook/autoregressive/NVIDIA/Nemotron3.5-Parse) for setup, chat requests, and Markdown/JSON export.
+`nvidia/Nemotron-3.5-Parse` extracts text, layout classes, tables and bounding boxes from
+page images. See the [Nemotron 3.5 Parse cookbook](/cookbook/autoregressive/NVIDIA/Nemotron3.5-Parse)
+for the launch command, the chat-completions request, Markdown and JSON export, and the
+supported inputs and limits.
 
-On NVIDIA CUDA, launch the BF16 checkpoint on one GPU. The checkpoint's custom
-configuration and image processor require `--trust-remote-code`.
-
-```bash
-sglang serve \
-  --model-path nvidia/Nemotron-3.5-Parse \
-  --trust-remote-code
-```
-
-<Note>
-`SGLANG_VIT_ENABLE_CUDA_GRAPH=1` is not supported because vision graphs do not
-preserve page boundaries.
-
-Some two-column outputs on A100 and H100 differ in formatting or reading order,
-or omit a line. On A100, `--mm-attention-backend sdpa` passed the tested reference
-pages. A reliable H100 workaround has not been confirmed.
-</Note>
-
+The example below sends the same task prompt through the native `/generate` API instead.
 Send one page per request using the published task prompt. Keep special tokens in
 the response because they encode the layout classes and bounding boxes.
 
