@@ -1,4 +1,5 @@
-"""Unit tests for sglang.srt.environ: EnvField semantics and the deprecated-env registry."""
+"""Unit tests for sglang.srt.environ: EnvField semantics, the deprecated-env
+registry, and the single cache root every compiled-kernel cache hangs off."""
 
 import os
 import re
@@ -13,6 +14,8 @@ from sglang.srt.environ import (
     _DeprecatedEnv,
     envs,
     freeze_env_reads,
+    redirect_third_party_caches,
+    third_party_cache_defaults,
     validate_env_values,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -228,6 +231,95 @@ class TestFreezeEnvReads(unittest.TestCase):
             self.assertIs(field.get(), True)
             field.clear()
             self.assertIs(field.get(), field.default)
+
+
+class TestUnifiedCacheRoot(unittest.TestCase):
+    """SGLANG_CACHE_DIR is the one root every compiled-kernel cache hangs off.
+
+    Upstream issue sgl-project/sglang#19612 asked for a single place an operator
+    sets to relocate, warm or volume-mount every JIT and precompilation
+    artifact. These assertions are what "single" means in practice: an unset
+    per-cache variable derives from the root, moving the root moves all of them
+    together, and an explicit per-cache value still wins.
+
+    Base class note: the other classes in this file deliberately keep it free of
+    torch so that it also guards environ's stdlib-only contract, and
+    `CustomTestCase` imports torch. These are deterministic path assertions with
+    nothing to retry, so they follow the file.
+    """
+
+    # Per-cache variables whose default tracks SGLANG_CACHE_DIR, with the
+    # subdirectory each takes under it.
+    CACHE_DIR_SUBDIRS = (
+        ("SGLANG_JIT_CACHE_DIR", "jit"),
+        ("SGLANG_DG_CACHE_DIR", "deep_gemm"),
+        ("SGLANG_CUTE_AOT_CACHE_DIR", "cute_aot"),
+        ("SGLANG_QWEN4_PLE_FILE_DIR", "ple"),
+    )
+    # A root no CI runner would already be using, so a stale ambient value
+    # cannot make an assertion pass for the wrong reason.
+    ROOT = "/mnt/nvme0/sglang-cache"
+
+    def setUp(self):
+        # Snapshot the whole environment: these tests unset variables, which
+        # `override` cannot express, and a CI runner may well have set some.
+        patcher = patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.fields = [
+            (getattr(envs, name), subdir) for name, subdir in self.CACHE_DIR_SUBDIRS
+        ]
+        for field, _ in self.fields:
+            field.clear()
+        envs.SGLANG_CACHE_DIR.clear()
+
+    def test_defaults_resolve_under_the_default_root(self):
+        root = os.path.expanduser(envs.SGLANG_CACHE_DIR.get())
+        for field, subdir in self.fields:
+            with self.subTest(env=field.name):
+                self.assertEqual(field.get(), os.path.join(root, subdir))
+
+    def test_moving_the_root_moves_every_cache_dir(self):
+        with envs.SGLANG_CACHE_DIR.override(self.ROOT):
+            for field, subdir in self.fields:
+                with self.subTest(env=field.name):
+                    self.assertEqual(field.get(), os.path.join(self.ROOT, subdir))
+
+    def test_an_explicit_per_cache_dir_still_wins(self):
+        elsewhere = "/mnt/scratch/kernel-cache"
+        with envs.SGLANG_CACHE_DIR.override(self.ROOT):
+            for field, _ in self.fields:
+                with self.subTest(env=field.name), field.override(elsewhere):
+                    self.assertEqual(field.get(), elsewhere)
+
+    def test_third_party_cache_defaults_stay_under_the_root(self):
+        with envs.SGLANG_CACHE_DIR.override(self.ROOT):
+            defaults = third_party_cache_defaults()
+        # The two the issue named explicitly; Inductor's default would otherwise
+        # be a /tmp/torchinductor_<user> directory shared with other users.
+        self.assertIn("TRITON_CACHE_DIR", defaults)
+        self.assertIn("TORCHINDUCTOR_CACHE_DIR", defaults)
+        for key, value in defaults.items():
+            with self.subTest(env=key):
+                self.assertEqual(os.path.commonpath([self.ROOT, value]), self.ROOT)
+
+    def test_redirect_claims_an_unset_variable_but_keeps_an_explicit_one(self):
+        explicit = "/mnt/scratch/triton-cache"
+        with envs.SGLANG_CACHE_DIR.override(self.ROOT):
+            os.environ["TRITON_CACHE_DIR"] = explicit
+            os.environ.pop("TORCHINDUCTOR_CACHE_DIR", None)
+            redirect_third_party_caches()
+
+            # An operator's own value is never overwritten.
+            self.assertEqual(os.environ["TRITON_CACHE_DIR"], explicit)
+            # An unset one is claimed here, at `import sglang` time. That is
+            # what keeps Inductor's CachingAutotuner from setting
+            # TRITON_CACHE_DIR itself: it only does so while the variable reads
+            # as unset, and it points it under TORCHINDUCTOR_CACHE_DIR.
+            self.assertEqual(
+                os.environ["TORCHINDUCTOR_CACHE_DIR"],
+                os.path.join(self.ROOT, "inductor"),
+            )
 
 
 if __name__ == "__main__":

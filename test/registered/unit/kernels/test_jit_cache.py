@@ -17,10 +17,11 @@ import pytest
 
 from sglang.kernels.jit.utils import arch
 from sglang.kernels.jit.utils.arch import CompileArch
-from sglang.kernels.jit.utils.compile import cache, ninja, toolchain
+from sglang.kernels.jit.utils.compile import cache, ninja, sailify, toolchain
 from sglang.kernels.jit.utils.compile.paths import KERNEL_PATH
 from sglang.kernels.jit.utils.compile.sail_flags import filter_hgcc_flags
 from sglang.kernels.jit.utils.compile.spec import BuildSpec
+from sglang.srt.environ import envs
 from sglang.srt.utils import is_xpu
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -92,6 +93,43 @@ def _publish_leaf(scope: pathlib.Path, paths, *, module_name="m") -> pathlib.Pat
     (leaf / cache._DEPS_FILE).write_bytes(msgspec.json.encode(entries))
     (leaf / f"{module_name}.so").write_bytes(b"")
     return leaf
+
+
+# --------------------------------------------------------------------------
+# Cache root
+# --------------------------------------------------------------------------
+
+
+def test_cache_root_tracks_the_sglang_cache_dir(monkeypatch):
+    """An unset SGLANG_JIT_CACHE_DIR resolves under SGLANG_CACHE_DIR.
+
+    That is what lets an operator move every compiled-kernel cache -- Triton,
+    Inductor, DeepGEMM, CuTe AOT and these builds -- with one variable instead
+    of stranding the JIT builds under the old root (sgl-project/sglang#19612).
+    `delenv` rather than `override` because `override` cannot express "unset".
+    """
+    monkeypatch.delenv("SGLANG_JIT_CACHE_DIR", raising=False)
+    with envs.SGLANG_CACHE_DIR.override("/mnt/nvme0/sglang-cache"):
+        assert cache.cache_root() == pathlib.Path("/mnt/nvme0/sglang-cache/jit")
+        # The PPU source mirror reads the same root, so it moves along with it.
+        assert sailify._sailify_root() == pathlib.Path(
+            "/mnt/nvme0/sglang-cache/jit/sailified"
+        )
+
+
+def test_an_explicit_jit_cache_dir_wins_over_the_root():
+    with envs.SGLANG_CACHE_DIR.override("/mnt/nvme0/sglang-cache"):
+        with envs.SGLANG_JIT_CACHE_DIR.override("/mnt/scratch/jit"):
+            assert cache.cache_root() == pathlib.Path("/mnt/scratch/jit")
+
+
+def test_an_empty_jit_cache_dir_is_not_the_working_directory():
+    """An EnvStr keeps "" as a value, so the empty case needs its own branch:
+    `pathlib.Path("")` is `.`, which would scatter build directories across
+    whatever each process happened to chdir to."""
+    with envs.SGLANG_CACHE_DIR.override("/mnt/nvme0/sglang-cache"):
+        with envs.SGLANG_JIT_CACHE_DIR.override(""):
+            assert cache.cache_root() == pathlib.Path("/mnt/nvme0/sglang-cache/jit")
 
 
 # --------------------------------------------------------------------------

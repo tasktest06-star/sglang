@@ -1,0 +1,883 @@
+<html xmlns:o="urn:schemas-microsoft-com:office:office"
+      xmlns:w="urn:schemas-microsoft-com:office:word"
+      xmlns="http://www.w3.org/TR/REC-html40">
+<head>
+<meta charset="utf-8">
+<meta name="ProgId" content="Word.Document">
+<meta name="Generator" content="Microsoft Word">
+<!--[if gte mso 9]><xml><w:WordDocument><w:View>Print</w:View></w:WordDocument></xml><![endif]-->
+<style>@page WordSection1 { size: 21cm 29.7cm; margin: 2cm; }
+ div.WordSection1 { page: WordSection1; }
+ body { font-family: Calibri, sans-serif; font-size: 11pt; }
+ pre { font-family: Consolas, monospace; font-size: 9pt; background: #f5f5f5;
+       border: 1pt solid #ddd; padding: 6pt; }
+ tt { font-family: Consolas, monospace; font-size: 10pt; }
+ table { font-size: 9pt; }</style>
+</head>
+<body><div class="WordSection1">
+
+<h1>Unified JIT and precompilation cache directory</h1>
+
+<p>Branch documentation for upstream issue sgl-project/sglang#19612
+(https://github.com/sgl-project/sglang/issues/19612), branch
+<b>feat/issue-19612-unified-cache-dir</b>.</p>
+
+<h2>1. Summary</h2>
+
+<p>Upstream issue sgl-project/sglang#19612 asked for one configurable root under
+which every JIT and precompilation cache lives, so that an operator can place,
+warm, mount and clean compiled artifacts in one place instead of chasing
+<tt>TRITON_CACHE_DIR</tt>, <tt>TORCHINDUCTOR_CACHE_DIR</tt> and
+<tt>SGLANG_DG_CACHE_DIR</tt> separately. Most of that ask is already implemented
+on <tt>main</tt>: <tt>SGLANG_CACHE_DIR</tt> is the root,
+<tt>_default_cache_subdir()</tt> derives per-cache defaults from it, and
+<tt>redirect_third_party_caches()</tt> points the third-party variables at it from
+<tt>sglang/__init__.py</tt>. This branch closes the one cache that did not follow
+the root &#8212; the in-tree <tt>sglang.kernels</tt> JIT build cache behind
+<tt>SGLANG_JIT_CACHE_DIR</tt>, whose default was a hardcoded
+<tt>~/.cache/sglang/jit</tt> in two call sites &#8212; and adds the regression
+coverage and the documentation that records the full current state.</p>
+
+<table border=1 cellspacing=0 cellpadding=4>
+<tr><td><b>Field</b></td><td><b>Value</b></td></tr>
+<tr><td>Issue</td><td>[Feature] Unified JIT / Precompilation Cache Directory</td></tr>
+<tr><td>Upstream link</td><td>https://github.com/sgl-project/sglang/issues/19612</td></tr>
+<tr><td>Branch</td><td>feat/issue-19612-unified-cache-dir</td></tr>
+<tr><td>Type</td><td>Fix</td></tr>
+<tr><td>Affected modules</td><td>sglang/srt/environ.py, sglang/kernels/jit/utils/compile/{cache,sailify}.py, docs/docs/references/environment_variables.mdx</td></tr>
+</table>
+
+<h2>2. Background</h2>
+
+<h3>2.1 What a JIT cache is</h3>
+
+<p>SGLang does not ship a compiled binary for every kernel it can run. Several
+compilers run at serving time, on the machine that will execute the kernel:</p>
+
+<ul>
+<li><b>Triton</b> compiles <tt>@triton.jit</tt> Python kernels to PTX or GCN
+assembly the first time a given set of constexpr arguments is seen.</li>
+<li><b>PyTorch Inductor</b> (<tt>torch.compile</tt>) generates C++ and Triton
+source for a captured FX graph, then compiles it.</li>
+<li><b>DeepGEMM</b>, <b>TileLang</b>, <b>CuTe DSL</b> and SGLang's own
+<tt>sglang.kernels</tt> JIT each compile CUDA or HIP sources with <tt>nvcc</tt>,
+<tt>hipcc</tt> or <tt>hgcc</tt>.</li>
+<li>The <b>CUDA driver</b> itself JIT-compiles PTX to SASS when a binary has no
+cubin for the local architecture.</li>
+</ul>
+
+<p>Each of these writes its output into a cache directory keyed by a content hash,
+so the second process to need the same kernel loads a <tt>.so</tt> or a cubin
+instead of running the compiler again. A cold cache costs real wall-clock time: a
+DeepGEMM precompile pass is measured in minutes, and the <tt>convrot_int8</tt> JIT
+module takes about a minute with <tt>nvcc</tt> on the machine
+(<tt>docs/docs/sglang-diffusion/quantization.mdx:460-463</tt>).</p>
+
+<h3>2.2 Why a /tmp default hurts on a shared cluster node</h3>
+
+<p>PyTorch Inductor's default cache directory is
+<tt>{tempfile.gettempdir()}/torchinductor_{username}</tt>, computed in
+<tt>torch/_inductor/runtime/runtime_utils.py</tt> (<tt>cache_dir()</tt>). On a
+shared node that is a problem in three distinct ways:</p>
+
+<ol>
+<li><b>It is not persistent.</b> <tt>/tmp</tt> is frequently <tt>tmpfs</tt> (backed
+by RAM) or is cleaned between jobs, so every container start pays the compile
+again. On a node whose <tt>/tmp</tt> is <tt>tmpfs</tt>, the cache also competes with
+the host memory the KV pool is sized against.</li>
+<li><b>It is not shareable.</b> An operator who wants to bake a warm cache into an
+image, or mount one from a shared NVMe, has to know and mount each compiler's own
+directory separately.</li>
+<li><b>It is per-user but not per-job.</b> Two jobs from the same user on the same
+node write into the same <tt>torchinductor_&lt;user&gt;</tt> tree concurrently.</li>
+</ol>
+
+<p>The same reasoning applies to Triton's own <tt>~/.triton/cache</tt> default: it
+is persistent, but it sits outside any directory an operator would think to manage
+as "the SGLang cache".</p>
+
+<h3>2.3 What already exists on main</h3>
+
+<p>Three pieces are already in place and this branch builds on them rather than
+replacing them:</p>
+
+<ul>
+<li><tt>SGLANG_CACHE_DIR</tt> (<tt>python/sglang/srt/environ.py:1730</tt>) is the
+single root, defaulting to <tt>~/.cache/sglang</tt>.</li>
+<li><tt>_default_cache_subdir(name)</tt>
+(<tt>python/sglang/srt/environ.py:32-38</tt>) returns
+<tt>{SGLANG_CACHE_DIR}/name</tt> and is passed as a <i>callable</i> default so that
+it is resolved on first read rather than at class-definition time. That matters
+because <tt>SGLANG_CACHE_DIR</tt> is declared further down the same class body, and
+because a test that overrides the root must see the derived values move.</li>
+<li><tt>third_party_cache_defaults()</tt> and
+<tt>redirect_third_party_caches()</tt>
+(<tt>python/sglang/srt/environ.py:3178-3209</tt>) <tt>setdefault</tt> the upstream
+cache variables to subdirectories of the root.
+<tt>python/sglang/__init__.py:11-15</tt> calls the redirect at the top of the
+package <tt>__init__</tt>, before anything imports torch.</li>
+</ul>
+
+<h2>3. Root cause and motivation</h2>
+
+<p>The issue's table of fragmentation is mostly historical now. What remained is
+narrower, and it is the one item the last comment on the issue points at:
+"Changed <tt>SGLANG_JIT_CACHE_DIR</tt> from <tt>EnvStr(None)</tt> to lazy default
+tracking <tt>SGLANG_CACHE_DIR</tt> [...] Now all JIT/precompilation caches resolve
+under a single configurable root."</p>
+
+<p>On <tt>main</tt>, <tt>SGLANG_JIT_CACHE_DIR</tt> was declared as
+<tt>EnvStr(None)</tt> and both of its consumers substituted a literal
+<tt>"~/.cache/sglang/jit"</tt> when it read as unset. That literal is correct only
+while <tt>SGLANG_CACHE_DIR</tt> is at its own default. Set the root to anything else
+and the in-tree JIT cache stays behind:</p>
+
+<pre>SGLANG_CACHE_DIR=/mnt/nvme0/sglang-cache
+
+  deep_gemm  -&gt; /mnt/nvme0/sglang-cache/deep_gemm
+  cute_aot   -&gt; /mnt/nvme0/sglang-cache/cute_aot
+  triton     -&gt; /mnt/nvme0/sglang-cache/triton
+  inductor   -&gt; /mnt/nvme0/sglang-cache/inductor
+  jit        -&gt; /home/&lt;user&gt;/.cache/sglang/jit     &lt;-- stranded under the old root</pre>
+
+<p>That output is from running the real <tt>environ.py</tt> from <tt>main</tt> as a
+standalone module (it imports only the standard library) with the old
+<tt>cache_root()</tt> body alongside it. The practical consequences:</p>
+
+<ul>
+<li>An operator who mounts <tt>SGLANG_CACHE_DIR</tt> from a shared NVMe gets every
+cache on the fast disk except the <tt>sglang.kernels</tt> builds.</li>
+<li>A rootless container that redirects the root to a writable path still has the
+JIT cache pointing at a <tt>$HOME</tt> it may not be able to write.
+<tt>scripts/ci/cuda/rootless_runtime_contract.py:31</tt> works around exactly this
+by pinning <tt>SGLANG_JIT_CACHE_DIR</tt> explicitly next to the root, alongside
+<tt>SGLANG_DG_CACHE_DIR</tt> and <tt>SGLANG_CUTE_AOT_CACHE_DIR</tt>, which would not
+need pinning if they did not already derive.</li>
+<li>The default was written out twice, in two modules, so the two could drift.</li>
+</ul>
+
+<h3>3.1 The Inductor-overwrites-Triton ordering hazard</h3>
+
+<p>The issue's sharpest complaint is this one: "When PyTorch Inductor runs first, it
+can set <tt>TRITON_CACHE_DIR</tt> to its own subdir, so later Triton JIT (including
+allocator) writes under <tt>/tmp</tt>."</p>
+
+<p>That mechanism is real and still present in PyTorch.
+<tt>CachingAutotuner.__init__</tt> in
+<tt>torch/_inductor/runtime/triton_heuristics.py</tt> contains:</p>
+
+<pre>if os.getenv("TRITON_CACHE_DIR") is None:
+    os.environ["TRITON_CACHE_DIR"] = os.path.join(
+        cache_dir(),
+        "triton",
+        str(self.triton_meta.get("device", 0)),
+    )</pre>
+
+<p><tt>cache_dir()</tt> is the Inductor root, so an unset <tt>TRITON_CACHE_DIR</tt>
+becomes <tt>/tmp/torchinductor_&lt;user&gt;/triton/&lt;device&gt;</tt> the moment
+the first autotuner is constructed, and every later direct <tt>@triton.jit</tt>
+compile in the process follows it there.</p>
+
+<p><b>The hazard is no longer reachable from any in-tree entry path.</b> The guard is
+ordering, not detection: <tt>redirect_third_party_caches()</tt> runs at
+<tt>python/sglang/__init__.py:15</tt>, which Python executes to completion before any
+<tt>sglang.*</tt> submodule, so <tt>TRITON_CACHE_DIR</tt> is already non-<tt>None</tt>
+before torch is even imported. The <tt>os.getenv(...) is None</tt> test above then
+never fires. The residual exposure is a process that resolves an Inductor cache
+directory <i>before</i> its first <tt>import sglang</tt> &#8212; for instance a
+benchmark script that compiles a model with <tt>torch.compile</tt> and only then
+imports SGLang. <tt>redirect_third_party_caches()</tt> documents that residue in its
+own docstring ("Must be called early").</p>
+
+<h3>3.2 Deliberate non-changes</h3>
+
+<p>Two further gaps are real but are not touched here, because fixing them would move
+an existing deployment's cache without warning. They are recorded in the table below
+and in section 7.</p>
+
+<ul>
+<li><tt>SGLANG_CACHE_DIR</tt> does not honour <tt>XDG_CACHE_HOME</tt>, although the
+issue asked for "<tt>~/.cache/sglang</tt> (or <tt>$XDG_CACHE_HOME/sglang</tt> when
+set)". The diffusion registry does honour it
+(<tt>python/sglang/multimodal_gen/envs.py:176-180</tt>), so the two halves of the tree
+disagree.</li>
+<li><tt>TVM_FFI_CACHE_DIR</tt> is absent from <tt>third_party_cache_defaults()</tt>
+even though <tt>apache-tvm-ffi</tt> is a hard dependency
+(<tt>python/pyproject.toml:27</tt>), the CuTe AOT loader uses it
+(<tt>python/sglang/kernels/jit/cute_aot_cache.py:70-72</tt>), and CI already pins it
+under the sglang root (<tt>scripts/ci/cuda/rootless_runtime_contract.py:35</tt>).</li>
+</ul>
+
+<h2>4. Current state: every cache root the runtime writes to</h2>
+
+<p>"Derives from <tt>SGLANG_CACHE_DIR</tt>" means the default moves when you set the
+root. "Can land in <tt>/tmp</tt>" is about the default actually used by an SGLang
+process, not about the upstream library's default in isolation.</p>
+
+<table border=1 cellspacing=0 cellpadding=3>
+<tr>
+<td><b>#</b></td><td><b>Cache</b></td><td><b>Controlled by</b></td><td><b>Default path</b></td>
+<td><b>Derives from SGLANG_CACHE_DIR?</b></td><td><b>Can land in /tmp?</b></td><td><b>Evidence</b></td>
+</tr>
+<tr><td>1</td><td>sglang.kernels JIT builds</td><td>SGLANG_JIT_CACHE_DIR</td><td>{SGLANG_CACHE_DIR}/jit</td><td>Yes &#8212; <b>changed on this branch</b> (was a hardcoded ~/.cache/sglang/jit)</td><td>No</td><td>environ.py:1745, kernels/jit/utils/compile/cache.py:324-337</td></tr>
+<tr><td>2</td><td>PPU sailify source mirror</td><td>SGLANG_JIT_CACHE_DIR</td><td>{SGLANG_CACHE_DIR}/jit/sailified</td><td>Yes &#8212; <b>changed on this branch</b></td><td>No</td><td>kernels/jit/utils/compile/sailify.py:80-88</td></tr>
+<tr><td>3</td><td>Triton JIT</td><td>TRITON_CACHE_DIR</td><td>{SGLANG_CACHE_DIR}/triton</td><td>Yes, via setdefault</td><td>Only if Inductor resolved it before import sglang</td><td>environ.py:3181, sglang/__init__.py:15</td></tr>
+<tr><td>4</td><td>PyTorch Inductor</td><td>TORCHINDUCTOR_CACHE_DIR</td><td>{SGLANG_CACHE_DIR}/inductor (torch's own default is /tmp/torchinductor_&lt;user&gt;)</td><td>Yes, via setdefault</td><td>Only if resolved before import sglang</td><td>environ.py:3182</td></tr>
+<tr><td>5</td><td>CUDA driver PTX JIT</td><td>CUDA_CACHE_PATH</td><td>{SGLANG_CACHE_DIR}/nv</td><td>Yes, via setdefault</td><td>No</td><td>environ.py:3183</td></tr>
+<tr><td>6</td><td>TileLang</td><td>TILELANG_CACHE_DIR</td><td>{SGLANG_CACHE_DIR}/tilelang</td><td>Yes, via setdefault</td><td>No</td><td>environ.py:3187</td></tr>
+<tr><td>7</td><td>Humming</td><td>HUMMING_CACHE_DIR, HUMMING_TMP_DIR</td><td>{SGLANG_CACHE_DIR}/humming/{cache,tmp}</td><td>Yes, via setdefault</td><td>No</td><td>environ.py:3188-3189</td></tr>
+<tr><td>8</td><td>FlashInfer JIT workspace</td><td>FLASHINFER_WORKSPACE_BASE</td><td>{SGLANG_CACHE_DIR} (FlashInfer appends .cache/flashinfer itself)</td><td>Yes, via setdefault</td><td>No</td><td>environ.py:3190-3192</td></tr>
+<tr><td>9</td><td>DeepGEMM JIT</td><td>SGLANG_DG_CACHE_DIR, exported as DG_JIT_CACHE_DIR</td><td>{SGLANG_CACHE_DIR}/deep_gemm</td><td>Yes</td><td>No</td><td>environ.py:1718, srt/layers/deep_gemm_wrapper/compile_utils.py:56-58</td></tr>
+<tr><td>10</td><td>CuTe DSL AOT objects</td><td>SGLANG_CUTE_AOT_CACHE_DIR (empty string keeps compilation process-local)</td><td>{SGLANG_CACHE_DIR}/cute_aot</td><td>Yes</td><td>No</td><td>environ.py:1734, kernels/jit/cute_aot_cache.py:409-421</td></tr>
+<tr><td>11</td><td>SGLangBackend torch.compile cache</td><td>none (derived); re-points rows 3 and 4 into itself</td><td>{SGLANG_CACHE_DIR}/torch_compile_cache/&lt;hash&gt;/rank_&lt;r&gt;_&lt;dp&gt;/&lt;model_tag&gt;/{inductor,triton}_cache</td><td>Yes</td><td>No</td><td>srt/compilation/backend.py:408-421, srt/compilation/compiler_interface.py:196-201</td></tr>
+<tr><td>12</td><td>FlashInfer autotune results</td><td>SGLANG_FLASHINFER_AUTOTUNE_CACHE (on/off only)</td><td>{SGLANG_CACHE_DIR}/flashinfer/autotune/...</td><td>Yes</td><td>No</td><td>srt/model_executor/runner/flashinfer_autotune.py:233-239, :326-332</td></tr>
+<tr><td>13</td><td>FlashAttention-3 kernels-hub lockfile</td><td>none</td><td>{SGLANG_CACHE_DIR}/kernels.lock</td><td>Yes</td><td>No</td><td>kernels/ops/attention/flash_attention_v3.py:42-44</td></tr>
+<tr><td>14</td><td>Rust extension builds</td><td>cache_dir argument</td><td>{SGLANG_CACHE_DIR}/rust_extensions</td><td>Yes</td><td>No</td><td>srt/rust_extensions/loader.py:388-392</td></tr>
+<tr><td>15</td><td>GPU P2P access probe</td><td>none</td><td>{SGLANG_CACHE_DIR}/gpu_p2p_access_cache_for_&lt;devices&gt;.json</td><td>Yes</td><td>No</td><td>srt/distributed/device_communicators/custom_all_reduce_utils.py:269-273</td></tr>
+<tr><td>16</td><td>Paged-experts disk tier</td><td>none</td><td>{SGLANG_CACHE_DIR}/paged_experts</td><td>Yes</td><td>No</td><td>srt/layers/moe/paged_experts/expert_cache.py:110</td></tr>
+<tr><td>17</td><td>Qwen4 PLE file table</td><td>SGLANG_QWEN4_PLE_FILE_DIR</td><td>{SGLANG_CACHE_DIR}/ple</td><td>Yes</td><td>No</td><td>environ.py:373</td></tr>
+<tr><td>18</td><td>Diffusion torch.compile cache</td><td>SGLANG_DIFFUSION_CACHE_ROOT</td><td>{XDG_CACHE_HOME or ~/.cache}/sgl_diffusion/torch_compile_cache/{inductor,triton}</td><td><b>No</b> &#8212; separate root</td><td>No</td><td>multimodal_gen/envs.py:222-228, multimodal_gen/runtime/managers/gpu_worker.py:379-411</td></tr>
+<tr><td>19</td><td>Diffusion host spill</td><td>SGLANG_DIFFUSION_HOST_SPILL_DIR</td><td>~/.cache/sglang/diffusion/host_spill (a literal, not derived)</td><td><b>No</b></td><td>No</td><td>multimodal_gen/envs.py:300-303</td></tr>
+<tr><td>20</td><td>tvm-ffi JIT</td><td>TVM_FFI_CACHE_DIR</td><td>tvm-ffi's own default; SGLang does not set it</td><td><b>No</b></td><td>Not verified</td><td>absent from environ.py:3178-3193; pinned by scripts/ci/cuda/rootless_runtime_contract.py:35</td></tr>
+</table>
+
+<p>Out of scope, listed so the table is not read as exhaustive over all <tt>/tmp</tt>
+defaults: <tt>SGLANG_TORCH_PROFILER_DIR</tt>
+(<tt>python/sglang/srt/environ.py:559</tt>) and
+<tt>SGLANG_EXPERT_DISTRIBUTION_RECORDER_DIR</tt> (<tt>:1668</tt>) both default to
+<tt>/tmp</tt>, but they hold diagnostic output rather than compiled artifacts, so the
+issue's reasoning about reuse and persistence does not apply to them.</p>
+
+<h3>4.1 The variables the issue speculated about</h3>
+
+<p>The issue proposes <tt>SGLANG_TRITON_CACHE_DIR</tt> and
+<tt>SGLANG_TORCHINDUCTOR_CACHE_DIR</tt> "if implemented", and a new
+<tt>SGLANG_JIT_CACHE_ROOT</tt>. None of the three exists, and none should be
+added:</p>
+
+<ul>
+<li><tt>.agents/skills/env-var-conventions/SKILL.md</tt> Rule 1 keeps upstream-owned
+variables under their upstream prefix. <tt>third_party_cache_defaults()</tt> sets
+<tt>TRITON_CACHE_DIR</tt> and <tt>TORCHINDUCTOR_CACHE_DIR</tt> directly, which is both
+the shorter path and the only one the upstream library actually reads. A parallel
+<tt>SGLANG_TRITON_CACHE_DIR</tt> would need forwarding code and would give two answers
+to one question.</li>
+<li><tt>SGLANG_JIT_CACHE_ROOT</tt> would duplicate <tt>SGLANG_CACHE_DIR</tt>. The brief
+for this branch and the skill agree: reuse the existing root.</li>
+</ul>
+
+<h3>4.2 Which entry paths apply the settings</h3>
+
+<p>The issue claims the redirect is applied in "engine, gRPC launcher, scheduler
+process" only, and that "custom/PD launchers may not set it". That is no longer true,
+and the reason is structural rather than a list of call sites: the only producer of
+these variables is <tt>redirect_third_party_caches()</tt>, and it is called from
+<tt>python/sglang/__init__.py:15</tt>, the body of the package <tt>__init__</tt>.
+<tt>sglang</tt> is a regular package with a non-empty <tt>__init__.py</tt>, while
+<tt>sglang/srt/</tt> and <tt>sglang/multimodal_gen/tools/</tt> are namespace
+subdirectories under it, so Python executes that <tt>__init__</tt> to completion before
+any <tt>sglang.*</tt> submodule. Every <tt>python -m sglang.&lt;anything&gt;</tt>, every
+<tt>import sglang.&lt;anything&gt;</tt> and every console script therefore runs the
+redirect before the importing module's own body, which means a module-scope
+<tt>import torch</tt> above a <tt>from sglang...</tt> line in a package module cannot
+invert the order.</p>
+
+<p>An audit of the whole tree found no serving entry path that skips it:</p>
+
+<ul>
+<li>Console scripts <tt>sglang</tt> and <tt>killall_sglang</tt>
+(<tt>python/pyproject.toml:249-250</tt>) dispatch through <tt>sglang.cli.*</tt>.</li>
+<li>Worker processes are started with a <tt>sglang.*</tt> function as the target
+&#8212; the scheduler, DP controller and detokenizers at
+<tt>python/sglang/srt/entrypoints/engine.py:960</tt>, <tt>:1000</tt> and
+<tt>:1114</tt>; the scheduler under DP at
+<tt>python/sglang/srt/managers/data_parallel_controller.py:853</tt>; the PD encoder at
+<tt>python/sglang/srt/disaggregation/encoder/runtime.py:1791</tt>; the diffusion
+<tt>gpu_worker</tt> at
+<tt>python/sglang/multimodal_gen/runtime/launch_server.py:185</tt>. A <tt>spawn</tt>
+child re-imports a <tt>sglang.</tt> module and so runs the redirect itself; a
+<tt>fork</tt> child inherits the already-set variables.</li>
+<li>Ray actors (<tt>python/sglang/srt/ray/scheduler_actor.py:30</tt>) matter most here,
+because a Ray worker started independently of the launcher inherits no environment. Its
+actor module is <tt>sglang.srt.ray.*</tt>, so it runs the redirect in-process.</li>
+</ul>
+
+<p>Three classes of process do <i>not</i> run it, and none of them is a serving
+path:</p>
+
+<ol>
+<li><b>Raw-file-path children of an already-redirected parent.</b> The P2P capability
+probe re-executes its own file
+(<tt>python/sglang/srt/distributed/device_communicators/custom_all_reduce_utils.py:311</tt>),
+and that file imports torch at <tt>:18-20</tt> before its first <tt>sglang</tt> import
+at <tt>:23</tt>. The NPU profile analyser deliberately spawns an SGLang-free child
+(<tt>python/sglang/srt/observability/profile_analysis_npu.py:180-187</tt>). Both inherit
+the parent's environment &#8212; neither passes <tt>env=</tt> &#8212; and importing torch
+resolves none of the seven keys on its own, so the outcome is correct. Their coverage
+rests on inheritance rather than on an in-process call.</li>
+<li><b>AOT wheel builds.</b> <tt>python/sglang/kernels/aot/setup_rocm.py</tt>,
+<tt>setup_musa.py</tt>, <tt>setup_sail.py</tt> and <tt>setup_metal.py</tt> import torch
+and drive hipcc, mcc, nvcc or the MLX extension builder with no <tt>sglang</tt> import
+anywhere, and <tt>python/sglang/kernels/aot/pyproject.toml</tt> builds through
+<tt>scikit_build_core</tt> in an isolated PEP 517 environment. These are build-time, not
+serve-time: they produce a wheel rather than populating a serving cache.</li>
+<li><b>import sgl_kernel in a non-SGLang host</b>, which can trigger driver PTX JIT
+against an unredirected <tt>CUDA_CACHE_PATH</tt>. Same reasoning &#8212; not a serving
+path.</li>
+</ol>
+
+<p>No change is made for any of the three. Putting the redirect inside the AOT setup
+scripts would make a build script depend on the runtime package, and the other two are
+correct through inheritance today.</p>
+
+<h2>5. Code walkthrough &#8212; before</h2>
+
+<h3>5.1 python/sglang/srt/environ.py:1742-1744 (on main)</h3>
+
+<pre>    # JIT kernel build cache. None = unset, resolving to ~/.cache/sglang/jit;
+    # point it at a persistent mount to share builds across CI jobs.
+    SGLANG_JIT_CACHE_DIR = EnvStr(None)</pre>
+
+<p><tt>EnvStr(None)</tt> makes <tt>.get()</tt> return <tt>None</tt> when the variable is
+unset, which pushes the whole question of "what is the default" out to the call sites.
+Compare the two neighbours that got this right &#8212;
+<tt>SGLANG_DG_CACHE_DIR = EnvStr(lambda: _default_cache_subdir("deep_gemm"))</tt> at line
+1718 and
+<tt>SGLANG_CUTE_AOT_CACHE_DIR = EnvStr(lambda: _default_cache_subdir("cute_aot"))</tt> at
+line 1734.</p>
+
+<h3>5.2 python/sglang/kernels/jit/utils/compile/cache.py:324-326 (on main)</h3>
+
+<pre>def cache_root() -&gt; pathlib.Path:
+    configured = envs.SGLANG_JIT_CACHE_DIR.get() or "~/.cache/sglang/jit"
+    return pathlib.Path(configured).expanduser()</pre>
+
+<p>The <tt>or "~/.cache/sglang/jit"</tt> is the bug. It reproduces the <i>value</i> of
+<tt>SGLANG_CACHE_DIR</tt>'s default rather than reading the variable, so it cannot follow
+the root.</p>
+
+<h3>5.3 python/sglang/kernels/jit/utils/compile/sailify.py:81-83 (on main)</h3>
+
+<pre>def _sailify_root() -&gt; pathlib.Path:
+    configured = envs.SGLANG_JIT_CACHE_DIR.get() or "~/.cache/sglang/jit"
+    return pathlib.Path(configured).expanduser() / "sailified"</pre>
+
+<p>The same two lines again, in a second module. The PPU source mirror has to sit under
+the same root as the builds whose keys depend on it, so the duplication is also a
+correctness coupling waiting to break.</p>
+
+<h2>6. Code walkthrough &#8212; after</h2>
+
+<h3>6.1 python/sglang/srt/environ.py:1742-1745</h3>
+
+<pre>    # JIT kernel build cache. Resolved lazily so it tracks SGLANG_CACHE_DIR, the
+    # one root an operator moves to relocate every compiled-kernel cache at once;
+    # point it at a persistent mount to share builds across CI jobs.
+    SGLANG_JIT_CACHE_DIR = EnvStr(lambda: _default_cache_subdir("jit"))</pre>
+
+<p>The callable default is the mechanism the file already uses for this exact purpose,
+and the comment at <tt>environ.py:32-38</tt> explains why it must be callable:
+<tt>SGLANG_CACHE_DIR</tt> is declared later in the same class body, and resolving late is
+what lets a test override the root and see the derived value move. No new variable, no
+new helper, no alias &#8212; the descriptor keeps its name, so
+<tt>.agents/skills/env-var-conventions/SKILL.md</tt> Rule 5 (renames need
+<tt>*WithAlias</tt>, removals need <tt>_DEPRECATED_ENVS</tt>) does not come into
+play.</p>
+
+<h3>6.2 python/sglang/kernels/jit/utils/compile/cache.py:324-337</h3>
+
+<pre>def cache_root() -&gt; pathlib.Path:
+    """Where published builds live: ``SGLANG_JIT_CACHE_DIR``.
+
+    Unset, that resolves to ``{SGLANG_CACHE_DIR}/jit``, so moving
+    SGLANG_CACHE_DIR moves this cache along with the Triton, Inductor,
+    DeepGEMM and CuTe AOT ones rather than stranding builds under the old
+    root. An explicitly empty value counts as unset -- an EnvStr keeps ``""``
+    as a value, and ``pathlib.Path("")`` would scatter build directories
+    across whatever each process happened to chdir to.
+    """
+    configured = envs.SGLANG_JIT_CACHE_DIR.get()
+    if not configured:
+        configured = os.path.join(envs.SGLANG_CACHE_DIR.get(), "jit")
+    return pathlib.Path(configured).expanduser()</pre>
+
+<p>The explicit empty-string branch replaces the old <tt>or</tt> fallback rather than
+dropping it. <tt>EnvStr</tt> sets <tt>_empty_is_unset = False</tt>
+(<tt>python/sglang/srt/environ.py:167-168</tt>), so <tt>SGLANG_JIT_CACHE_DIR=""</tt>
+reads back as the empty string and not as the default &#8212; the repo relies on that for
+<tt>SGLANG_CUTE_AOT_CACHE_DIR</tt>, where an empty value means "keep compilation
+process-local". Without the branch, an empty value would make <tt>cache_root()</tt>
+return <tt>pathlib.Path(".")</tt> and publish build directories into whatever each
+process's working directory happened to be. Keeping the old <tt>or</tt>-fallback
+semantics means no shell that clears the variable changes behaviour.</p>
+
+<h3>6.3 python/sglang/kernels/jit/utils/compile/sailify.py:80-88</h3>
+
+<pre>def _sailify_root() -&gt; pathlib.Path:
+    # Imported lazily for the same reason as in _mirror_digest below: cache
+    # imports this module for the environment fingerprint, so a top-level
+    # import would be circular. Reusing cache_root keeps the mirror under the
+    # same JIT cache root the builds themselves use, including when
+    # SGLANG_CACHE_DIR moves that root.
+    from sglang.kernels.jit.utils.compile.cache import cache_root
+
+    return cache_root() / "sailified"</pre>
+
+<p>Delegating removes the duplicate literal instead of updating it twice. The lazy import
+is not new machinery: <tt>_mirror_digest</tt> at
+<tt>python/sglang/kernels/jit/utils/compile/sailify.py:150</tt> already imports
+<tt>cache</tt> inside the function body for the same cycle, and the comment points at it.
+<tt>from sglang.srt.environ import envs</tt> was dropped from the module's imports because
+<tt>_sailify_root</tt> was its only user.</p>
+
+<h3>6.4 Documentation</h3>
+
+<p><tt>docs/docs/references/environment_variables.mdx:27</tt> previously listed only
+Triton, Inductor, FlashInfer, the CUDA driver and DeepGEMM as rooted under
+<tt>SGLANG_CACHE_DIR</tt>. It now also names TileLang, the CuTe AOT objects and the JIT
+builds, and states that the third-party variables are set at <tt>import sglang</tt> time
+&#8212; which is the sentence an operator needs to understand why Inductor cannot
+claim <tt>TRITON_CACHE_DIR</tt> first. <tt>SGLANG_JIT_CACHE_DIR</tt> gained a row of its
+own at line 34; it was previously documented nowhere but a diffusion quantization page,
+whose stale <tt>~/.cache/sglang/jit</tt> default is corrected to
+<tt>{SGLANG_CACHE_DIR}/jit</tt>.</p>
+
+<h2>7. Flowcharts</h2>
+
+<h3>Diagram 1 &#8212; every cache root and the variable that controls it</h3>
+
+<table border=1 cellspacing=0 cellpadding=5>
+<tr><td colspan=3 align=center bgcolor="#dce6f2"><b>SGLANG_CACHE_DIR</b><br>default ~/.cache/sglang &#183; environ.py:1730</td></tr>
+<tr><td colspan=3 align=center>&#8595;&nbsp;&nbsp;&nbsp;&#8595;&nbsp;&nbsp;&nbsp;&#8595;</td></tr>
+<tr>
+<td align=center bgcolor="#eef2f7"><b>_default_cache_subdir(name)</b><br>callable env defaults<br>environ.py:32-38</td>
+<td align=center bgcolor="#eef2f7"><b>third_party_cache_defaults()</b><br>os.environ.setdefault<br>environ.py:3178-3193</td>
+<td align=center bgcolor="#eef2f7"><b>envs.SGLANG_CACHE_DIR.get()</b><br>joined at the call site</td>
+</tr>
+<tr><td align=center>&#8595;</td><td align=center>&#8595;</td><td align=center>&#8595;</td></tr>
+<tr>
+<td bgcolor="#e9f5ec">SGLANG_JIT_CACHE_DIR &#8594; {root}/jit<br><i>(changed on this branch)</i><br>SGLANG_DG_CACHE_DIR &#8594; {root}/deep_gemm<br>SGLANG_CUTE_AOT_CACHE_DIR &#8594; {root}/cute_aot<br>SGLANG_QWEN4_PLE_FILE_DIR &#8594; {root}/ple</td>
+<td bgcolor="#eef2f7">TRITON_CACHE_DIR &#8594; {root}/triton<br>TORCHINDUCTOR_CACHE_DIR &#8594; {root}/inductor<br>CUDA_CACHE_PATH &#8594; {root}/nv<br>TILELANG_CACHE_DIR &#8594; {root}/tilelang<br>HUMMING_CACHE_DIR / HUMMING_TMP_DIR<br>FLASHINFER_WORKSPACE_BASE &#8594; {root}</td>
+<td bgcolor="#eef2f7">torch_compile_cache/&lt;hash&gt;/rank_*<br>flashinfer/autotune/...<br>kernels.lock (FlashAttention-3)<br>rust_extensions/<br>gpu_p2p_access_cache_for_*.json<br>paged_experts/</td>
+</tr>
+<tr><td colspan=3 align=center>&#8595;&nbsp;&nbsp;&nbsp;&#8595;&nbsp;&nbsp;&nbsp;&#8595;</td></tr>
+<tr><td colspan=3 align=center bgcolor="#dce6f2"><b>one filesystem tree under SGLANG_CACHE_DIR</b><br>mount it, warm it, delete it as a unit</td></tr>
+</table>
+
+<p><b>Outliers that do not hang off the root:</b></p>
+
+<table border=1 cellspacing=0 cellpadding=5>
+<tr>
+<td bgcolor="#fbe9e7"><b>Outlier 1 &#8212; a second root</b><br>SGLANG_DIFFUSION_CACHE_ROOT<br>default {XDG_CACHE_HOME or ~/.cache}/sgl_diffusion<br>multimodal_gen/envs.py:225<br>&#8595;<br>torch_compile_cache/{inductor,triton}<br>gpu_worker.py:379-411</td>
+<td bgcolor="#fbe9e7"><b>Outlier 2 &#8212; never set by SGLang</b><br>TVM_FFI_CACHE_DIR<br>absent from third_party_cache_defaults()<br>CI pins it by hand: rootless_runtime_contract.py:35<br>&#8595;<br>tvm-ffi's own default (not verified here)</td>
+</tr>
+</table>
+
+<p><b>Caption.</b> Every cache root and the environment variable that controls it,
+resolving down to the filesystem.</p>
+
+<p><b>Reading it.</b> There is one root with three mechanisms hanging off it. A per-cache
+<tt>SGLANG_*</tt> variable gets a callable default through
+<tt>_default_cache_subdir</tt>; an upstream variable gets a <tt>setdefault</tt> through
+<tt>third_party_cache_defaults()</tt>; and a path with no variable of its own is joined
+against the root at its call site. Everything in the first table lands under one directory
+tree an operator can mount, warm or delete as a unit. Two things do not: the diffusion
+tree, which has its own root by design, and <tt>TVM_FFI_CACHE_DIR</tt>, which SGLang never
+sets. Before this branch, <tt>SGLANG_JIT_CACHE_DIR</tt> hung off a fourth, unlabelled
+mechanism &#8212; a string literal &#8212; and so did not move with the root.</p>
+
+<p><b>Mermaid source (for reproduction):</b></p>
+
+<pre>flowchart TD
+    ROOT["SGLANG_CACHE_DIR&lt;br/&gt;default ~/.cache/sglang&lt;br/&gt;environ.py:1730"]
+
+    ROOT --&gt; HELPER["_default_cache_subdir(name)&lt;br/&gt;environ.py:32-38"]
+    ROOT --&gt; TPD["third_party_cache_defaults()&lt;br/&gt;environ.py:3178-3193"]
+    ROOT --&gt; DIRECT["read directly via envs.SGLANG_CACHE_DIR.get()"]
+
+    HELPER --&gt; JIT["SGLANG_JIT_CACHE_DIR&lt;br/&gt;{root}/jit"]
+    HELPER --&gt; DG["SGLANG_DG_CACHE_DIR&lt;br/&gt;{root}/deep_gemm"]
+    HELPER --&gt; CUTE["SGLANG_CUTE_AOT_CACHE_DIR&lt;br/&gt;{root}/cute_aot"]
+    HELPER --&gt; PLE["SGLANG_QWEN4_PLE_FILE_DIR&lt;br/&gt;{root}/ple"]
+
+    TPD --&gt; TRITON["TRITON_CACHE_DIR&lt;br/&gt;{root}/triton"]
+    TPD --&gt; IND["TORCHINDUCTOR_CACHE_DIR&lt;br/&gt;{root}/inductor"]
+    TPD --&gt; NV["CUDA_CACHE_PATH&lt;br/&gt;{root}/nv"]
+    TPD --&gt; TL["TILELANG_CACHE_DIR&lt;br/&gt;{root}/tilelang"]
+    TPD --&gt; HUM["HUMMING_CACHE_DIR / HUMMING_TMP_DIR"]
+    TPD --&gt; FIW["FLASHINFER_WORKSPACE_BASE&lt;br/&gt;{root}"]
+
+    DIRECT --&gt; TC["torch_compile_cache/&amp;lt;hash&amp;gt;/rank_*"]
+    DIRECT --&gt; FIA["flashinfer/autotune/..."]
+    DIRECT --&gt; FA3["kernels.lock"]
+    DIRECT --&gt; RUST["rust_extensions/"]
+    DIRECT --&gt; P2P["gpu_p2p_access_cache_for_*.json"]
+    DIRECT --&gt; PE["paged_experts/"]
+
+    JIT --&gt; FS[("filesystem under SGLANG_CACHE_DIR")]
+    DG --&gt; FS
+    CUTE --&gt; FS
+    PLE --&gt; FS
+    TRITON --&gt; FS
+    IND --&gt; FS
+    NV --&gt; FS
+    TL --&gt; FS
+    HUM --&gt; FS
+    FIW --&gt; FS
+    TC --&gt; FS
+    FIA --&gt; FS
+    FA3 --&gt; FS
+    RUST --&gt; FS
+    P2P --&gt; FS
+    PE --&gt; FS
+
+    DROOT["SGLANG_DIFFUSION_CACHE_ROOT&lt;br/&gt;multimodal_gen/envs.py:225"]
+    DROOT --&gt; DTC["torch_compile_cache/{inductor,triton}&lt;br/&gt;gpu_worker.py:379-411"]
+    DTC --&gt; DFS[("a second root, not derived")]
+
+    TVM["TVM_FFI_CACHE_DIR&lt;br/&gt;never set by sglang"] --&gt; TFS[("tvm-ffi's own default")]</pre>
+
+<h3>Diagram 2 &#8212; the Inductor/Triton ordering hazard, before and after</h3>
+
+<table border=1 cellspacing=0 cellpadding=5>
+<tr>
+<td width="50%" align=center bgcolor="#dce6f2"><b>Before the redirect existed<br>(the state the issue describes)</b></td>
+<td width="50%" align=center bgcolor="#dce6f2"><b>After #32434, on main today</b></td>
+</tr>
+<tr>
+<td align=center bgcolor="#eef2f7">process starts, TRITON_CACHE_DIR unset</td>
+<td align=center bgcolor="#e9f5ec">import sglang<br>python/sglang/__init__.py:15</td>
+</tr>
+<tr><td align=center>&#8595;</td><td align=center>&#8595;</td></tr>
+<tr>
+<td align=center bgcolor="#eef2f7">torch.compile runs on the first batch</td>
+<td align=center bgcolor="#e9f5ec">redirect_third_party_caches()<br>setdefault TRITON_CACHE_DIR,<br>TORCHINDUCTOR_CACHE_DIR, ...<br>environ.py:3196-3209</td>
+</tr>
+<tr><td align=center>&#8595;</td><td align=center>&#8595;</td></tr>
+<tr>
+<td align=center bgcolor="#fbe9e7">Inductor cache_dir():<br>TORCHINDUCTOR_CACHE_DIR unset<br>&#8594; /tmp/torchinductor_&lt;user&gt;</td>
+<td align=center bgcolor="#eef2f7">import torch, then torch.compile<br>on the first batch</td>
+</tr>
+<tr><td align=center>&#8595;</td><td align=center>&#8595;</td></tr>
+<tr>
+<td align=center bgcolor="#fbe9e7">CachingAutotuner.__init__ sees<br>TRITON_CACHE_DIR is None<br>&#8594; sets it under the Inductor root</td>
+<td align=center bgcolor="#e9f5ec">Inductor cache_dir(): already set<br>&#8594; {SGLANG_CACHE_DIR}/inductor</td>
+</tr>
+<tr><td align=center>&#8595;</td><td align=center>&#8595;</td></tr>
+<tr>
+<td align=center bgcolor="#fbe9e7"><b>/tmp/torchinductor_&lt;user&gt;/triton/0</b></td>
+<td align=center bgcolor="#e9f5ec">CachingAutotuner.__init__: not None<br>&#8594; leaves TRITON_CACHE_DIR alone</td>
+</tr>
+<tr><td align=center>&#8593;</td><td align=center>&#8595;</td></tr>
+<tr>
+<td align=center bgcolor="#eef2f7">later direct @triton.jit compiles<br>(allocator, MoE kernels) follow it there</td>
+<td align=center bgcolor="#e9f5ec"><b>{SGLANG_CACHE_DIR}/triton</b><br>later direct @triton.jit compiles land here too</td>
+</tr>
+</table>
+
+<p><b>Caption.</b> The startup ordering that produces the Inductor/Triton hazard, before
+and after.</p>
+
+<p><b>Reading it.</b> The fix is ordering, not detection. Nothing inspects or repairs a
+bad <tt>TRITON_CACHE_DIR</tt>; SGLang simply claims the variable before torch can be
+imported, and Inductor's <tt>if os.getenv("TRITON_CACHE_DIR") is None</tt> then never
+fires. Because the claim happens in the package <tt>__init__</tt>, every entry path gets
+it for free &#8212; there is no per-launcher call to forget. The one path still exposed is
+a process that compiles with Inductor <i>before</i> its first <tt>import sglang</tt>,
+which no in-tree entry point does.</p>
+
+<p><b>Mermaid source (for reproduction):</b></p>
+
+<pre>flowchart TB
+    subgraph BEFORE["Before the redirect existed"]
+        B1["process starts, TRITON_CACHE_DIR unset"]
+        B2["torch.compile runs on the first batch"]
+        B3["Inductor cache_dir() -&gt; /tmp/torchinductor_&amp;lt;user&amp;gt;"]
+        B4["CachingAutotuner.__init__ sees None -&gt; sets it"]
+        B5[("/tmp/torchinductor_&amp;lt;user&amp;gt;/triton/0")]
+        B6["later direct @triton.jit compiles"]
+        B1 --&gt; B2 --&gt; B3 --&gt; B4 --&gt; B5
+        B6 --&gt; B5
+    end
+
+    subgraph AFTER["After #32434, on main today"]
+        A1["import sglang&lt;br/&gt;__init__.py:15"]
+        A2["redirect_third_party_caches()&lt;br/&gt;environ.py:3196-3209"]
+        A3["import torch"]
+        A4["torch.compile runs on the first batch"]
+        A5["Inductor cache_dir() -&gt; {SGLANG_CACHE_DIR}/inductor"]
+        A6["CachingAutotuner.__init__: not None -&gt; leaves it alone"]
+        A7[("{SGLANG_CACHE_DIR}/triton")]
+        A8["later direct @triton.jit compiles"]
+        A1 --&gt; A2 --&gt; A3 --&gt; A4 --&gt; A5 --&gt; A6 --&gt; A7
+        A8 --&gt; A7
+    end</pre>
+
+<h3>Diagram 3 &#8212; what this branch changes</h3>
+
+<table border=1 cellspacing=0 cellpadding=5>
+<tr>
+<td width="50%" align=center bgcolor="#dce6f2"><b>Before</b></td>
+<td width="50%" align=center bgcolor="#dce6f2"><b>After</b></td>
+</tr>
+<tr>
+<td align=center bgcolor="#eef2f7">SGLANG_CACHE_DIR = /mnt/nvme0/sglang-cache</td>
+<td align=center bgcolor="#eef2f7">SGLANG_CACHE_DIR = /mnt/nvme0/sglang-cache</td>
+</tr>
+<tr>
+<td align=center><i>(no edge)</i>&nbsp;&#8595;</td>
+<td align=center>&#8595;</td>
+</tr>
+<tr>
+<td align=center bgcolor="#fbe9e7">SGLANG_JIT_CACHE_DIR = EnvStr(None)<br>.get() returns None</td>
+<td align=center bgcolor="#e9f5ec">SGLANG_JIT_CACHE_DIR =<br>EnvStr(lambda: _default_cache_subdir('jit'))</td>
+</tr>
+<tr><td align=center>&#8595;&nbsp;&nbsp;&nbsp;&#8595;</td><td align=center>&#8595;&nbsp;&nbsp;&nbsp;&#8595;</td></tr>
+<tr>
+<td align=center bgcolor="#fbe9e7">cache.py: or '~/.cache/sglang/jit'<br>sailify.py: or '~/.cache/sglang/jit'</td>
+<td align=center bgcolor="#e9f5ec">cache.py: cache_root()<br>sailify.py: cache_root() / 'sailified'</td>
+</tr>
+<tr><td align=center>&#8595;</td><td align=center>&#8595;</td></tr>
+<tr>
+<td align=center bgcolor="#fbe9e7"><b>/home/&lt;user&gt;/.cache/sglang/jit</b><br>stranded under the old root</td>
+<td align=center bgcolor="#e9f5ec"><b>/mnt/nvme0/sglang-cache/jit</b><br>one path from the root to the directory</td>
+</tr>
+</table>
+
+<p><b>Caption.</b> What this branch changes: the missing edge between the root and the JIT
+cache.</p>
+
+<p><b>Reading it.</b> The "(no edge)" marker is the whole defect. On the left the root and
+the JIT cache are unconnected, and two modules each spell the old default out by hand. On
+the right there is a single path from the root to the directory, and <tt>sailify</tt>
+reads it through <tt>cache_root()</tt> instead of repeating it.</p>
+
+<p><b>Mermaid source (for reproduction):</b></p>
+
+<pre>flowchart LR
+    subgraph B["Before"]
+        BR["SGLANG_CACHE_DIR = /mnt/nvme0/sglang-cache"]
+        BE["SGLANG_JIT_CACHE_DIR = EnvStr(None) -&gt; .get() is None"]
+        BC["cache.py: or '~/.cache/sglang/jit'"]
+        BS["sailify.py: or '~/.cache/sglang/jit'"]
+        BO[("/home/&amp;lt;user&amp;gt;/.cache/sglang/jit")]
+        BR -.-&gt;|"no edge"| BE
+        BE --&gt; BC --&gt; BO
+        BE --&gt; BS --&gt; BO
+    end
+
+    subgraph A["After"]
+        AR["SGLANG_CACHE_DIR = /mnt/nvme0/sglang-cache"]
+        AE["SGLANG_JIT_CACHE_DIR = EnvStr(lambda: _default_cache_subdir('jit'))"]
+        AC["cache.py: cache_root()"]
+        AS["sailify.py: cache_root() / 'sailified'"]
+        AO[("/mnt/nvme0/sglang-cache/jit")]
+        AR --&gt; AE --&gt; AC --&gt; AO
+        AE --&gt; AS --&gt; AO
+    end</pre>
+
+<h2>8. Behavioural contract</h2>
+
+<p>What you may rely on after this change:</p>
+
+<ul>
+<li>With no cache variables set, every path in rows 1 to 17 of the table resolves under
+<tt>~/.cache/sglang</tt>, byte-for-byte as before. The new default for
+<tt>SGLANG_JIT_CACHE_DIR</tt> equals the literal it replaced whenever
+<tt>SGLANG_CACHE_DIR</tt> is at its own default, so a deployment that does not set the
+root sees no path change and keeps its warm cache.</li>
+<li>Setting <tt>SGLANG_CACHE_DIR</tt> now moves the <tt>sglang.kernels</tt> JIT cache along
+with the others. This <i>is</i> a behaviour change for a deployment that sets the root:
+its JIT builds move from <tt>~/.cache/sglang/jit</tt> to <tt>{root}/jit</tt> and the first
+run after the upgrade recompiles. That is the behaviour the issue asked for, and it is
+requested explicitly by setting the root; copying the old directory across avoids the
+recompile.</li>
+<li>An explicit <tt>SGLANG_JIT_CACHE_DIR</tt> still wins over the root, exactly as
+before.</li>
+<li>An empty <tt>SGLANG_JIT_CACHE_DIR</tt> still means "use the default", as it did through
+the old <tt>or</tt> fallback.</li>
+<li><tt>envs.SGLANG_JIT_CACHE_DIR.get()</tt> no longer returns <tt>None</tt>. Nothing in
+the tree depended on that; the two call sites changed here were the only readers.</li>
+<li><tt>envs.SGLANG_JIT_CACHE_DIR.is_set()</tt> is unchanged &#8212; it reads
+<tt>os.environ</tt>, not the default.</li>
+</ul>
+
+<p>Intentionally left unchanged:</p>
+
+<ul>
+<li><tt>SGLANG_CACHE_DIR</tt> does not honour <tt>XDG_CACHE_HOME</tt>. Adding it would
+silently relocate the whole cache tree for anyone who has that variable exported, which on
+many desktop and CI images is everyone. If the project wants it, it belongs in its own
+change with its own release note.</li>
+<li><tt>TVM_FFI_CACHE_DIR</tt> is still not in <tt>third_party_cache_defaults()</tt>.
+Adding it would move the tvm-ffi cache, and this sandbox has no <tt>tvm_ffi</tt> installed
+to confirm whether the variable names a cache root or a base directory the way
+<tt>FLASHINFER_WORKSPACE_BASE</tt> does. TODO: confirm tvm-ffi's own default and whether
+TVM_FFI_CACHE_DIR is a root or a base before adding it.</li>
+<li>The diffusion tree keeps <tt>SGLANG_DIFFUSION_CACHE_ROOT</tt> as a second root, and
+<tt>_configure_persistent_torch_compile_cache()</tt>
+(<tt>python/sglang/multimodal_gen/runtime/managers/gpu_worker.py:379-411</tt>) keeps
+re-pointing <tt>TRITON_CACHE_DIR</tt> and <tt>TORCHINDUCTOR_CACHE_DIR</tt> into it. Its
+guard already does the right thing in the dangerous direction: it replaces a value under
+<tt>tempfile.gettempdir()</tt> and preserves an explicit non-ephemeral one.</li>
+<li><tt>SGLangBackend</tt> keeps overwriting <tt>TORCHINDUCTOR_CACHE_DIR</tt> and
+<tt>TRITON_CACHE_DIR</tt> unconditionally in <tt>initialize_cache()</tt>
+(<tt>python/sglang/srt/compilation/compiler_interface.py:184-201</tt>). It points them
+into its own hash-keyed directory under <tt>SGLANG_CACHE_DIR</tt> so the whole directory
+can be copied to another machine, which is a deliberate design and stays inside the
+unified root.</li>
+<li>No new environment variable, no rename and no deprecation. Per
+<tt>.agents/skills/env-var-conventions/SKILL.md</tt>, <tt>SGLANG_JIT_CACHE_ROOT</tt>,
+<tt>SGLANG_TRITON_CACHE_DIR</tt> and <tt>SGLANG_TORCHINDUCTOR_CACHE_DIR</tt> are not
+added.</li>
+</ul>
+
+<h2>9. Testing and verification</h2>
+
+<h3>9.1 What was run</h3>
+
+<ul>
+<li><tt>/workshop/tools/run-precommit.sh</tt> over all seven changed files: every hook
+passed or was legitimately skipped for lack of a matching file type. No hook rewrote a
+file.</li>
+<li><tt>python3.13 -m compileall -q</tt> over all five changed Python files: clean.</li>
+<li>A standalone resolution check. <tt>python/sglang/srt/environ.py</tt> imports only the
+standard library, so it loads with <tt>importlib.util.spec_from_file_location</tt> without
+pulling in the rest of SGLang. Loading the file from <tt>main</tt> and from this branch
+side by side, with the respective <tt>cache_root()</tt> bodies, reproduces the stranded
+path before and the derived path after, and confirms that every value returned by
+<tt>third_party_cache_defaults()</tt> is the overridden root or a path under it.</li>
+<li>A static audit of every process entry point in the tree &#8212;
+<tt>[project.scripts]</tt> in all five <tt>pyproject.toml</tt> files, every non-test
+<tt>if __name__ == "__main__"</tt> block under <tt>python/sglang/</tt>, every
+<tt>Process</tt>, <tt>Popen</tt>, <tt>runpy</tt> and Ray-actor launch, and every
+<tt>python -m</tt> command documented under <tt>docs/</tt> &#8212; against the
+<tt>sglang/__init__.py</tt> redirect. The result is in section 4.2. This was a read of
+import order and launch mechanics, not an execution.</li>
+</ul>
+
+<h3>9.2 What was not run, and why</h3>
+
+<p>The sandbox has two CPUs, no GPU, and no installed <tt>sglang</tt>; the default
+interpreter is Python 3.9 while the package requires 3.11 or newer. <b>The test suite was
+not executed.</b> A reviewer with a working CPU environment should run:</p>
+
+<pre>pytest test/registered/unit/test_environ.py -v
+pytest test/registered/unit/kernels/test_jit_cache.py -v</pre>
+
+<p>Neither file needs a GPU. On a machine with a CUDA or PPU toolchain, a real
+<tt>load_jit</tt> of any module is the end-to-end check that builds land under the new
+root:</p>
+
+<pre>SGLANG_CACHE_DIR=/mnt/nvme0/sglang-cache \
+  python -c "from sglang.kernels.jit.utils.compile.cache import cache_root; print(cache_root())"
+# expect /mnt/nvme0/sglang-cache/jit</pre>
+
+<h3>9.3 Coverage added</h3>
+
+<p><tt>test/registered/unit/test_environ.py</tt> gains <tt>TestUnifiedCacheRoot</tt>,
+which is where the root-level invariants belong because that file already covers
+<tt>environ.py</tt> and is already registered for CPU CI
+(<tt>register_cpu_ci(est_time=15, suite="base-a-test-cpu")</tt>):</p>
+
+<table border=1 cellspacing=0 cellpadding=4>
+<tr><td><b>Test</b></td><td><b>Asserts</b></td></tr>
+<tr><td>test_defaults_resolve_under_the_default_root</td><td>with nothing set, all four derived variables resolve to {~/.cache/sglang}/&lt;subdir&gt;</td></tr>
+<tr><td>test_moving_the_root_moves_every_cache_dir</td><td>overriding SGLANG_CACHE_DIR moves all four together</td></tr>
+<tr><td>test_an_explicit_per_cache_dir_still_wins</td><td>a per-cache override beats the root</td></tr>
+<tr><td>test_third_party_cache_defaults_stay_under_the_root</td><td>every value from third_party_cache_defaults() is the root or under it, and TRITON_CACHE_DIR / TORCHINDUCTOR_CACHE_DIR are both present</td></tr>
+<tr><td>test_redirect_claims_an_unset_variable_but_keeps_an_explicit_one</td><td>redirect_third_party_caches() preserves an operator's explicit TRITON_CACHE_DIR and claims an unset TORCHINDUCTOR_CACHE_DIR &#8212; the setdefault semantics the ordering fix depends on</td></tr>
+</table>
+
+<p><tt>test/registered/unit/kernels/test_jit_cache.py</tt> gains three functions in a new
+"Cache root" section, covering <tt>cache_root()</tt> and <tt>_sailify_root()</tt>
+themselves: tracking the root when unset, an explicit override winning, and the
+empty-string branch resolving to the default rather than to
+<tt>pathlib.Path(".")</tt>.</p>
+
+<p>Two conventions in <tt>test/registered/unit/README.md</tt> are followed loosely and on
+purpose, both noted in the test source:</p>
+
+<ul>
+<li><tt>TestUnifiedCacheRoot</tt> subclasses <tt>unittest.TestCase</tt>, not
+<tt>CustomTestCase</tt>, matching the three classes already in <tt>test_environ.py</tt>.
+<tt>CustomTestCase</tt> comes from <tt>sglang.test.test_utils</tt>, which imports torch
+(<tt>python/sglang/test/test_utils.py:34</tt>); pulling that into the one test file that
+exercises a deliberately stdlib-only module would cost the file that property, and there is
+nothing to retry in a deterministic path assertion.</li>
+<li>The new tests in <tt>test_jit_cache.py</tt> are pytest functions with a
+<tt>pytest.main</tt> <tt>__main__</tt> block, matching that file.</li>
+</ul>
+
+<p>Both files already carry <tt>register_cpu_ci(...)</tt> and a <tt>__main__</tt> block, so
+the new tests are registered and runnable as-is.</p>
+
+<h3>9.4 Where monkeypatch is used instead of override</h3>
+
+<p><tt>.agents/skills/env-var-conventions/SKILL.md</tt> Rule 3 requires
+<tt>envs.X.override(...)</tt> rather than raw <tt>os.environ</tt> writes in tests, and that
+is what every <i>set</i> in the new tests uses. <tt>override</tt> cannot express "unset",
+though, so the two tests that need an absent variable use
+<tt>monkeypatch.delenv(..., raising=False)</tt> and <tt>patch.dict(os.environ)</tt>
+respectively; both restore the environment exactly, and the latter is already the idiom in
+<tt>test_environ.py</tt> (<tt>test_remaining_nv_mega_children_follow_master</tt>).</p>
+
+<h2>10. Risk, blast radius and rollback</h2>
+
+<p><b>Blast radius.</b> Every deployment that compiles a <tt>sglang.kernels</tt> JIT
+module, which means every accelerator, because the cache layer is hardware-agnostic. The
+change affects only <i>where</i> that cache is written. No kernel code, no cache key and no
+build flag changes, so a cache entry built before this change is still a valid hit
+afterwards at its new path. The PPU <tt>sailified</tt> mirror moves with the builds it
+keys, which is the same directory relationship as before.</p>
+
+<p><b>The one behavioural risk</b> is the recompile described in section 8: a deployment
+that sets <tt>SGLANG_CACHE_DIR</tt> and relies on a warm JIT cache at
+<tt>~/.cache/sglang/jit</tt> recompiles once after the upgrade. The mitigation is a
+<tt>mv ~/.cache/sglang/jit "$SGLANG_CACHE_DIR/jit"</tt>, and the alternative &#8212; leaving
+the cache stranded &#8212; is the defect. A deployment that does not set
+<tt>SGLANG_CACHE_DIR</tt> is unaffected.</p>
+
+<p><b>Import risk.</b> <tt>sailify._sailify_root()</tt> now imports <tt>cache</tt> lazily.
+A top-level import would be circular (<tt>cache</tt> imports <tt>sailify</tt> for the
+environment fingerprint at <tt>cache.py:252-254</tt>), which is why the import sits inside
+the function, as it already does in <tt>_mirror_digest</tt>. The test file imports both
+modules at top level, so a reintroduced cycle fails collection rather than a GPU run.</p>
+
+<p><b>Not verified.</b> Nothing here was executed against a GPU, a real compiler, or an
+installed <tt>sglang</tt>. The PPU <tt>sailify</tt> path in particular has no CPU-only
+coverage beyond the new path assertion.</p>
+
+<p><b>Rollback.</b> Revert the commit. The three code hunks are independent of each other
+only in the sense that reverting <tt>environ.py</tt> alone would restore the stranded
+behaviour while leaving <tt>cache_root()</tt> reading a now-<tt>None</tt> value through the
+<tt>if not configured</tt> branch &#8212; which still resolves correctly, so a partial
+revert degrades to correct-but-redundant rather than broken. Reverting all of it restores
+<tt>main</tt>'s behaviour exactly.</p>
+
+<h2>11. References</h2>
+
+<ul>
+<li>Upstream issue: https://github.com/sgl-project/sglang/issues/19612</li>
+<li>Earlier attempts referenced from the issue thread: PR #19629 (abandoned with
+conflicts), PR #44068 (fix(environ): align SGLANG_JIT_CACHE_DIR default with
+SGLANG_CACHE_DIR), and PR #32434, which the fourth comment credits with delivering
+<tt>third_party_cache_defaults()</tt> / <tt>redirect_third_party_caches()</tt>.</li>
+<li>Repo skill followed: <tt>.agents/skills/env-var-conventions/SKILL.md</tt> (Rules 1, 2,
+3, 4, 5 and the Rule 1 decision table on upstream-prefixed variables).</li>
+<li>Test placement: <tt>test/registered/unit/README.md</tt>.</li>
+<li>Files changed: <tt>python/sglang/srt/environ.py</tt>,
+<tt>python/sglang/kernels/jit/utils/compile/cache.py</tt>,
+<tt>python/sglang/kernels/jit/utils/compile/sailify.py</tt>,
+<tt>docs/docs/references/environment_variables.mdx</tt>,
+<tt>docs/docs/sglang-diffusion/quantization.mdx</tt>,
+<tt>test/registered/unit/test_environ.py</tt>,
+<tt>test/registered/unit/kernels/test_jit_cache.py</tt>.</li>
+<li>Upstream code quoted: <tt>torch/_inductor/runtime/triton_heuristics.py</tt>
+(<tt>CachingAutotuner.__init__</tt>) and
+<tt>torch/_inductor/runtime/runtime_utils.py</tt> (<tt>cache_dir()</tt>), read from torch
+2.4.1 in this sandbox.</li>
+</ul>
+
+</div></body>
+</html>
