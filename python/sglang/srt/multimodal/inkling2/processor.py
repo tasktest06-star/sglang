@@ -9,7 +9,7 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalProcesso
 from sglang.srt.multimodal.cache import resolve_multimodal_item_hash
 from sglang.srt.multimodal.encoder_preprocessing import EncoderPreprocessOutput
 from sglang.srt.multimodal.inkling2 import Inkling2ImageProcessor
-from sglang.srt.multimodal.media_io import ImageData, download_remote_media
+from sglang.srt.multimodal.media_io import ImageData
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.srt.parser.inkling_tokenizer import IMAGE_TOKEN_ID
@@ -31,12 +31,16 @@ class Inkling2Processor:
 
 
 def _resolve_image(image):
+    """Unwrap the request's media container down to the item the loader takes.
+
+    The URL itself is resolved by ``Inkling2ImageProcessor``, which delegates to
+    the shared ``get_image_bytes``; resolving it a second time here would apply a
+    hard-coded timeout instead of the operator's ``--media-url-timeout``.
+    """
     if isinstance(image, Mapping):
-        image = image["url"]
-    elif isinstance(image, ImageData):
-        image = image.url
-    if isinstance(image, str) and image.startswith(("http://", "https://")):
-        return download_remote_media(image, timeout=30)
+        return image["url"]
+    if isinstance(image, ImageData):
+        return image.url
     return image
 
 

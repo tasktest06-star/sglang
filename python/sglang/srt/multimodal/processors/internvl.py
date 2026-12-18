@@ -253,17 +253,6 @@ class InternVLProcessor(BaseMultimodalProcessor):
         frames_per_video = max(1, max_total_frames // max(num_videos, 1))
         return max(1, min(int(requested), int(frames_per_video)))
 
-    @staticmethod
-    def _has_special_format(image_data, video_data):
-        """Check if any input items use processor_output or precomputed_embedding format."""
-        for data in list(image_data or []) + list(video_data or []):
-            if isinstance(data, dict) and data.get("format") in (
-                "processor_output",
-                "precomputed_embedding",
-            ):
-                return True
-        return False
-
     async def _process_special_format(
         self, image_data, video_data, input_text, request_obj, **kwargs
     ):
@@ -349,9 +338,13 @@ class InternVLProcessor(BaseMultimodalProcessor):
     ):
         video_data = getattr(request_obj, "video_data", None) or []
 
-        # Handle processor_output and precomputed_embedding formats
-        if isinstance(input_text, list) or self._has_special_format(
-            image_data, video_data
+        # Handle processor_output and precomputed_embedding formats. The shared
+        # detector decides, so every spelling the common path accepts -- the
+        # MultimodalInputFormat member and its name as well as the lower-case
+        # string the offline Engine examples use -- reaches this branch.
+        if isinstance(input_text, list) or any(
+            self._is_preprocessed_input(item)
+            for item in [*(image_data or []), *(video_data or [])]
         ):
             return await self._process_special_format(
                 image_data=image_data,

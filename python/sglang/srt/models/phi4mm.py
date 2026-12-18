@@ -40,7 +40,7 @@ from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.idefics2 import Idefics2VisionTransformer
 from sglang.srt.models.llama import LlamaForCausalLM
 from sglang.srt.models.phi4mm_audio import AudioEmbedding
-from sglang.srt.multimodal.modality import Modality
+from sglang.srt.multimodal.modality import Modality, MultimodalInputFormat
 
 logger = logging.getLogger(__name__)
 
@@ -408,6 +408,9 @@ class Phi4MMForCausalLM(nn.Module):
 
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         dtype = next(self.vision_encoder.parameters()).dtype
+        precomputed = _caller_embeddings(items)
+        if precomputed is not None:
+            return precomputed.type(dtype)
         pixel_values = torch.cat([item.feature for item in items], dim=0).type(dtype)
         image_attention_mask = torch.cat(
             [
@@ -429,6 +432,9 @@ class Phi4MMForCausalLM(nn.Module):
         embed_tokens_extend_param = next(self.embed_tokens_extend.parameters())
         device = embed_tokens_extend_param.device
         dtype = embed_tokens_extend_param.dtype
+        precomputed = _caller_embeddings(items)
+        if precomputed is not None:
+            return precomputed.type(dtype)
         audio_embeds = [
             self.embed_tokens_extend(
                 # item.feature: (num_audios_in_a_sequence, T, D)
@@ -525,6 +531,20 @@ class Phi4MMForCausalLM(nn.Module):
                     continue
                 weight_loader = getattr(param, "weight_loader", default_weight_loader)
                 weight_loader(param, loaded_weight)
+
+
+def _caller_embeddings(items: List[MultimodalDataItem]) -> Optional[torch.Tensor]:
+    """The caller's own embeddings, when the request sent those instead of media.
+
+    ``process_and_combine_mm_data`` marks such an item PRECOMPUTED_EMBEDDING and
+    leaves the tensor in ``feature``. Those rows are already in language-model
+    space, so the vision or audio encoder must not run on them. Checking the
+    first item is enough: ``validate_mm_data`` admits a precomputed item only as
+    the sole item of its modality.
+    """
+    if not items or items[0].format is not MultimodalInputFormat.PRECOMPUTED_EMBEDDING:
+        return None
+    return torch.cat([item.feature for item in items])
 
 
 EntryClass = [Phi4MMForCausalLM]

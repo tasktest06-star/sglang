@@ -1,17 +1,17 @@
 from __future__ import annotations
 
-import base64
 import io
 import json
 import os
 from pathlib import Path
-from urllib.request import urlopen
 
 import msgspec
 import numpy as np
 import torch
 from PIL import Image
 from transformers.image_processing_utils import BatchFeature
+
+from sglang.srt.multimodal.media_io import get_image_bytes
 
 IMAGE_PREPROCESSING = {
     "patch_size": 40,
@@ -35,29 +35,30 @@ class HydratedVisionTokenSpan(msgspec.Struct, frozen=True):
 
 
 def _load_image_bytes(image: bytes | str | os.PathLike | Image.Image) -> bytes:
-    if isinstance(image, (bytes, bytearray, memoryview)):
-        return bytes(image)
-    if isinstance(image, Image.Image):
+    """Normalize one image input to the encoded bytes this model preprocesses.
+
+    Only a PIL image is re-encoded here. Every other form -- raw bytes, an
+    http(s) URL, a ``file://`` URI, a local path, a ``data:`` URI, bare base64 --
+    goes to the shared ``get_image_bytes``, so Inkling2 resolves client media
+    under the same policy as every other model: a remote fetch runs through the
+    guarded downloader (private-address and domain checks, redirect and size
+    caps, ``--media-url-timeout``), a local path honours
+    ``--allow-local-media-files`` and ``--allowed-local-media-paths``, and every
+    byte is charged to the request's media budget.
+    """
+    if isinstance(image, (bytearray, memoryview)):
+        image = bytes(image)
+    elif isinstance(image, Image.Image):
         buffer = io.BytesIO()
         mode = "RGBA" if image.has_transparency_data else "RGB"
         with image.convert(mode) as pixels:
             pixels.save(buffer, format="PNG")
         return buffer.getvalue()
-    if isinstance(image, os.PathLike):
-        return Path(image).read_bytes()
-    if not isinstance(image, str):
+    elif isinstance(image, os.PathLike):
+        image = os.fsdecode(image)
+    if not isinstance(image, (bytes, str)):
         raise TypeError("Expected image bytes, a PIL image, a path, or an image URL")
-    if image.startswith("data:"):
-        header, separator, payload = image.partition(",")
-        if not separator or ";base64" not in header:
-            raise ValueError("Expected a base64 data URI")
-        return base64.b64decode(payload, validate=True)
-    if image.startswith(("http://", "https://")):
-        with urlopen(image, timeout=30) as response:
-            return response.read()
-    if "://" in image and not image.startswith("file://"):
-        raise ValueError("Unsupported image URL scheme")
-    return Path(image.removeprefix("file://")).read_bytes()
+    return get_image_bytes(image)
 
 
 def _decode_rgb(image_bytes: bytes) -> np.ndarray:
