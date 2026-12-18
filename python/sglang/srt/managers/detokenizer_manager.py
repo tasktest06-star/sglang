@@ -470,6 +470,9 @@ class DetokenizerManager(MultiHttpWorkerDetokenizerMixin):
             token_steps=recv_obj.token_steps,
             beam_search_output=recv_obj.beam_search_output,
             dp_ranks=recv_obj.dp_ranks,
+            # Batch-level, so it rides through unchanged; an idle batch has no
+            # row to decode and carries only this (see io_struct.LoadReport).
+            load=recv_obj.load,
         )
 
     def handle_detokenize_release_req(self, recv_req: DetokenizeReleaseReq):

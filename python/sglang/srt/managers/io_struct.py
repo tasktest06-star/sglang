@@ -1946,6 +1946,45 @@ def build_flat_top_logprobs_arrays(
     return val_arr, idx_arr, null_prefix
 
 
+class LoadReport(
+    msgspec.Struct,
+    array_like=True,  # type: ignore[call-arg]
+    frozen=True,  # type: ignore[call-arg]
+    gc=False,  # type: ignore[call-arg]
+):
+    """One scheduler's load, piggybacked on its generation output batches.
+
+    A compact projection of the ``LoadSnapshot`` that scheduler already built
+    for the DP-balancing writer (``LoadSnapshot.to_report``), holding the
+    fields a request router balances on. Piggybacking rides the output socket
+    the tokens already use, so a consumer sees the load as often as it sees
+    tokens without polling anything; the shared-memory watch path stays the
+    source for ``/v1/loads`` and DP dispatch.
+
+    One batch carries one report, not one per row: it describes the scheduler
+    at the moment it streamed the batch, not any single request.
+
+    Positional on the wire, like ``LoadStat``: a field may only be appended,
+    which keeps a decoder that predates it working (it ignores the extra
+    element) and one that postdates a producer working (it fills the default).
+    Every field has a default, so a report whose producer knew fewer of them
+    still decodes.
+    """
+
+    # The reporting scheduler's DP rank, and ``time.time()`` when it read its
+    # queues: a consumer ages a report by it and drops one it has already seen.
+    dp_rank: int = 0
+    timestamp: float = 0.0
+    num_running_reqs: int = 0
+    # Requests queued for prefill, in every queue the deployment mode has.
+    num_waiting_reqs: int = 0
+    num_used_tokens: int = 0  # KV tokens in use
+    num_total_tokens: int = 0  # KV tokens in use plus queued requests' tokens
+    num_waiting_uncached_tokens: int = 0  # Uncached prompt tokens awaiting prefill
+    max_total_num_tokens: int = 0  # KV capacity; 0 when unknown
+    max_running_requests: int = 0  # Scheduler running-request limit
+
+
 class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     # http_worker_ipcs: by row, the route the row carries, else None to use its
     # stored DetokenizeHeader's. Every row carries one under OutputSink.TOKENIZER,
@@ -2050,6 +2089,11 @@ class BatchTokenIDOutput(BaseBatchReq, kw_only=True):
     # None when no request in the batch has a selector.
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
 
+    # The sending scheduler's load (``SGLANG_ENABLE_PIGGYBACK_LOAD_REPORT``),
+    # None when the feature is off or no snapshot has been published yet. Keep
+    # it last: the field is appended positionally (see LoadReport).
+    load: Optional[LoadReport] = None
+
 
 class DetokenizeReleaseReq(BaseReq, kw_only=True):
     """Drops the detokenizer's state of a request that ended outside the output
@@ -2135,6 +2179,9 @@ class BatchStrOutput(BaseBatchReq, kw_only=True):
     input_top_logprobs_idx_flat: Optional[List[Optional[np.ndarray]]] = None
     input_top_logprobs_flat_null_prefix: Optional[List[Optional[int]]] = None
     input_top_logprobs_weights: Optional[List[Optional[np.ndarray]]] = None
+
+    # See BatchTokenIDOutput.load; the detokenizer passes it through. Keep it last.
+    load: Optional[LoadReport] = None
 
 
 def row_output_ids(output: Union[BatchTokenIDOutput, BatchStrOutput], i: int) -> array:

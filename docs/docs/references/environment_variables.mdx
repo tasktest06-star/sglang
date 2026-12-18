@@ -334,6 +334,7 @@ SGLang supports various environment variables that can be used to configure its 
 | `SGLANG_RETRACT_DECODE_STEPS` | Number of decode steps to look ahead when deciding to retract. | `20` |
 | `SGLANG_EMPTY_CACHE_INTERVAL` | Interval (seconds) at which to empty the device cache; set this if memory accumulates over a long serving period. `-1` disables. | `-1` |
 | `SGLANG_FORCE_STREAM_INTERVAL` | For non-streaming requests, flush intermediate output batches to the tokenizer manager every N decoded tokens (lower to `1` for accurate TTFT benchmarking). | `50` |
+| `SGLANG_ENABLE_PIGGYBACK_LOAD_REPORT` | Attach the scheduler's latest load snapshot to each generation output batch it streams, so a consumer of the token stream sees load without polling for it. The value is the snapshot already published for DP balancing, so no extra queue walk runs, and it is at most `--load-snapshot-publish-interval` decode steps old. Additive: the shared-memory watch path stays the source for `/v1/loads` and DP dispatch either way. | `false` |
 | `SGLANG_DYNAMIC_CHUNKING_SMOOTH_FACTOR` | Smoothing factor for dynamic prefill chunking. | `0.75` |
 | `SGLANG_SWA_EVICTION_INTERVAL` | Number of decode batches between sliding-window-attention out-of-window evictions. | `128` |
 | `SGLANG_RADIX_FORCE_MISS` | Force radix-cache misses (debugging/benchmarking). | `false` |

@@ -59,7 +59,11 @@ import msgspec.msgpack
 import msgspec.structs
 
 from sglang.srt.environ import envs
-from sglang.srt.managers.io_struct import num_input_tokens, tokenized_requests
+from sglang.srt.managers.io_struct import (
+    LoadReport,
+    num_input_tokens,
+    tokenized_requests,
+)
 from sglang.srt.runtime_context import get_parallel, get_serving
 from sglang.srt.utils.network import (
     is_zmq_endpoint_ipv6,
@@ -317,6 +321,26 @@ class LoadSnapshot(msgspec.Struct, omit_defaults=True):
             load[field] = msgspec.structs.asdict(section)
 
         return load
+
+    def to_report(self) -> LoadReport:
+        """The compact projection piggybacked on generation output batches.
+
+        A pure projection: the scheduler calls it on the snapshot it just
+        published, so the piggyback sink costs no second walk of the queues.
+        Only fields a request router balances on, so the hot per-batch message
+        grows by a short array of scalars rather than the whole snapshot.
+        """
+        return LoadReport(
+            dp_rank=self.dp_rank,
+            timestamp=self.timestamp,
+            num_running_reqs=self.num_running_reqs,
+            num_waiting_reqs=self.num_waiting_reqs,
+            num_used_tokens=self.num_used_tokens,
+            num_total_tokens=self.num_total_tokens,
+            num_waiting_uncached_tokens=self.num_waiting_uncached_tokens,
+            max_total_num_tokens=self.max_total_num_tokens,
+            max_running_requests=self.max_running_requests,
+        )
 
 
 # Flat scalar fields returned under "core": every struct field but the sections.

@@ -1,0 +1,1148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Piggyback server load report (issue #11186)</title>
+<style>
+:root {
+  --bg: #ffffff;
+  --fg: #1f2328;
+  --muted: #59636e;
+  --rule: #d1d9e0;
+  --code-bg: #f6f8fa;
+  --code-fg: #1f2328;
+  --accent: #2b6cb0;
+  --accent-bg: #e8f4ff;
+  --warn: #b7791f;
+  --warn-bg: #fff4e5;
+  --kw: #cf222e;
+  --str: #0a3069;
+  --com: #6e7781;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117;
+    --fg: #e6edf3;
+    --muted: #9198a1;
+    --rule: #30363d;
+    --code-bg: #161b22;
+    --code-fg: #e6edf3;
+    --accent: #6cb6ff;
+    --accent-bg: #10243a;
+    --warn: #e3b341;
+    --warn-bg: #2d2411;
+    --kw: #ff7b72;
+    --str: #a5d6ff;
+    --com: #8b949e;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto;
+  max-width: 62rem;
+  padding: 2rem 1.25rem 6rem;
+  background: var(--bg);
+  color: var(--fg);
+  font: 16px/1.65 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+}
+h1 { font-size: 1.9rem; line-height: 1.25; margin: 0 0 .5rem; }
+h2 { font-size: 1.4rem; margin: 2.75rem 0 .75rem; padding-bottom: .3rem; border-bottom: 1px solid var(--rule); }
+h3 { font-size: 1.12rem; margin: 2rem 0 .5rem; }
+h4 { font-size: 1rem; margin: 1.5rem 0 .4rem; color: var(--muted); }
+p, li { margin: .55rem 0; }
+a { color: var(--accent); }
+code {
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  font-size: .875em;
+  background: var(--code-bg);
+  padding: .12em .34em;
+  border-radius: 4px;
+}
+pre {
+  background: var(--code-bg);
+  color: var(--code-fg);
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  padding: .85rem 1rem;
+  overflow-x: auto;
+  font-size: .85rem;
+  line-height: 1.5;
+}
+pre code { background: none; padding: 0; font-size: 1em; }
+.kw { color: var(--kw); }
+.str { color: var(--str); }
+.com { color: var(--com); font-style: italic; }
+table { border-collapse: collapse; width: 100%; margin: 1rem 0; font-size: .92rem; }
+th, td { border: 1px solid var(--rule); padding: .45rem .6rem; text-align: left; vertical-align: top; }
+th { background: var(--code-bg); font-weight: 600; }
+blockquote {
+  margin: 1rem 0; padding: .1rem 1rem; border-left: 4px solid var(--rule); color: var(--muted);
+}
+figure { margin: 1.5rem 0; }
+figcaption { font-size: .88rem; color: var(--muted); margin-top: .5rem; }
+svg { width: 100%; height: auto; background: var(--bg); }
+.note {
+  background: var(--accent-bg); border-left: 4px solid var(--accent);
+  padding: .6rem 1rem; border-radius: 0 6px 6px 0; margin: 1rem 0;
+}
+.caution {
+  background: var(--warn-bg); border-left: 4px solid var(--warn);
+  padding: .6rem 1rem; border-radius: 0 6px 6px 0; margin: 1rem 0;
+}
+nav.toc { background: var(--code-bg); border: 1px solid var(--rule); border-radius: 6px; padding: .8rem 1.4rem; }
+nav.toc ol { margin: .3rem 0; padding-left: 1.3rem; }
+nav.toc li { margin: .2rem 0; }
+.subtitle { color: var(--muted); margin-top: 0; }
+</style>
+</head>
+<body>
+
+<h1>Piggyback server load report</h1>
+<p class="subtitle">SGLang issue #11186 &mdash; branch <code>feat/issue-11186-piggyback-load-report</code></p>
+
+<nav class="toc" aria-label="Table of contents">
+<strong>Contents</strong>
+<ol>
+<li><a href="#summary">Summary</a></li>
+<li><a href="#background">Background</a></li>
+<li><a href="#motivation">Root cause / motivation</a></li>
+<li><a href="#before">Code walkthrough &mdash; before</a></li>
+<li><a href="#after">Code walkthrough &mdash; after</a></li>
+<li><a href="#flowcharts">Flowcharts</a></li>
+<li><a href="#contract">Behavioural contract</a></li>
+<li><a href="#testing">Testing and verification</a></li>
+<li><a href="#risk">Risk, blast radius and rollback</a></li>
+<li><a href="#references">References</a></li>
+</ol>
+</nav>
+
+<h2 id="summary">1. Summary</h2>
+
+<p>Issue #11186 asks for a third way to get a scheduler's load out of the engine:
+besides the existing polling and watch paths, load information should <strong>ride along on
+the token messages the scheduler already streams back</strong>, and the watch mode must keep
+working so the HTTP worker always holds the latest load for external queries. This branch
+builds the producer half. A scheduler that has <code>SGLANG_ENABLE_PIGGYBACK_LOAD_REPORT=1</code>
+set projects the <code>LoadSnapshot</code> it already publishes for data-parallel balancing
+into a compact <code>LoadReport</code> and attaches it to each generation output batch, as a
+new optional trailing field on <code>BatchTokenIDOutput</code> and <code>BatchStrOutput</code>.
+Nothing is recomputed per token, no existing load path changes, and with the flag off the
+field is <code>None</code> on every message. The consumer half &mdash; the tokenizer manager
+storing the report and sgl-router reading it &mdash; is specified here but
+<strong>not implemented</strong>.</p>
+
+<table>
+<tr><th>Issue</th><td>sgl-project/sglang#11186 &mdash; "[Feature] Support piggyback server load report."</td></tr>
+<tr><th>Upstream link</th><td><a href="https://github.com/sgl-project/sglang/issues/11186">https://github.com/sgl-project/sglang/issues/11186</a></td></tr>
+<tr><th>Branch</th><td><code>feat/issue-11186-piggyback-load-report</code></td></tr>
+<tr><th>Type</th><td>Feat</td></tr>
+<tr><th>Affected modules</th><td><code>srt/managers/io_struct.py</code>, <code>srt/managers/load_snapshot.py</code>, <code>srt/managers/scheduler.py</code>, <code>srt/managers/scheduler_components/output_streamer.py</code>, <code>srt/managers/detokenizer_manager.py</code>, <code>srt/managers/multi_tokenizer_mixin.py</code>, <code>srt/environ.py</code></td></tr>
+</table>
+
+<h2 id="background">2. Background</h2>
+
+<h3>What "load" means for an inference server</h3>
+
+<p>An LLM inference server is not a stateless web server. A request occupies the engine for
+as long as it generates, and while it does, it holds a slice of the KV cache &mdash; the
+per-token attention state that is the engine's real scarce resource. So "load" is not one
+number:</p>
+
+<ul>
+<li><strong>Running requests</strong> &mdash; how many requests are currently decoding. Each one costs a row in every decode step.</li>
+<li><strong>Waiting requests</strong> &mdash; how many are queued for prefill and have not started. A long queue means new work will wait behind it.</li>
+<li><strong>KV tokens in use</strong> (<code>num_used_tokens</code>) and <strong>capacity</strong> (<code>max_total_num_tokens</code>) &mdash; how full the KV cache is. A server at 95% KV occupancy will start retracting or rejecting requests, no matter how few requests it is running.</li>
+<li><strong>Uncached prompt tokens awaiting prefill</strong> (<code>num_waiting_uncached_tokens</code>) &mdash; the compute a queued request still owes, net of prefix-cache hits. Twenty queued one-token requests and one queued 200k-token request are both "20 waiting" and "1 waiting", but their prefill cost differs by four orders of magnitude.</li>
+</ul>
+
+<p>A router that balances on request count alone will happily send a 200k-token prompt to
+the replica whose KV cache is already full. That is why SGLang reports a struct, not a
+counter.</p>
+
+<h3>Why a router needs it in real time</h3>
+
+<p>Two consumers want this data:</p>
+<ul>
+<li><strong>sgl-router</strong>, the external request router, sits in front of several engine replicas and must pick one per request. Its fallback signal is a router-side in-flight counter, which cannot see queue depth, KV pressure, or a replica that is slow because of cache misses.</li>
+<li><strong>The data-parallel controller</strong> (<code>DataParallelController</code>) sits <em>inside</em> one deployment and dispatches each request to one of N data-parallel ranks. With <code>--load-balance-method total_tokens</code> it needs per-rank load before every dispatch.</li>
+</ul>
+
+<p>Both decide in the time it takes to accept a request &mdash; microseconds. A load reading
+that is a second old sends a burst to the rank that was idle a second ago, which is the
+imbalance the issue is about.</p>
+
+<h3>The three load paths</h3>
+
+<p>Today SGLang has two, and this branch adds a third.</p>
+
+<p><strong>Poll</strong> &mdash; a client asks. <code>GET /v1/loads</code> reaches
+<code>TokenizerManager.get_loads</code>, which reads the shared-memory snapshot file and
+returns one <code>LoadSnapshot</code> per DP rank. Freshness is whatever the writer last
+wrote; the HTTP request itself does not reach the scheduler.</p>
+
+<p><strong>Watch</strong> &mdash; the scheduler writes. Every scheduler owns a
+<code>ShmLoadSnapshotWriter</code> (or a <code>ZmqLoadSnapshotWriter</code> for multi-node DP
+attention) and calls <code>Scheduler.publish_load_snapshot</code> from its event loop. That
+writes a full <code>LoadSnapshot</code> into the rank's slot of a <code>/dev/shm</code> mmap
+file. Every reader &mdash; the tokenizer manager serving <code>/v1/loads</code>, the DP
+controller's <code>refresh_load_budget</code> &mdash; reads the latest slot contents. This is
+what the issue means by "always storing the latest load information in http worker for
+external query", and it is the path that must not change. A separate
+<code>SchedulerLoadPublisher</code> publishes a trimmed <code>LoadStat</code> on a dedicated
+ZMQ PUB socket for a router that only knows the worker URL.</p>
+
+<p><strong>Piggyback</strong> (this branch) &mdash; the load rides the output socket the
+tokens already use. The scheduler attaches its latest report to each generation batch it
+streams, so anything downstream of the token stream sees load as often as it sees tokens,
+with no socket, no port, and no request of its own.</p>
+
+<h3>The scheduler's output path</h3>
+
+<p>The struct that carries generated tokens back is <code>BatchTokenIDOutput</code>
+(<code>python/sglang/srt/managers/io_struct.py:1949</code> after this change). The scheduler
+builds one per step in <code>_GenerationStreamAccumulator.to_payload</code> and sends it to the
+detokenizer, which decodes the token ids and forwards a <code>BatchStrOutput</code> to the
+tokenizer manager.</p>
+
+<p>Both are <code>msgspec.Struct</code> subclasses declared
+<code>tag=True, kw_only=True, array_like=True</code>, encoded with
+<code>io_struct.msgpack_encode</code>. <code>array_like=True</code> means a message is a msgpack
+<strong>array</strong>: <code>["BatchTokenIDOutput", &lt;field 0&gt;, &lt;field 1&gt;, ...]</code>.
+Field <em>position</em> is the contract, not field name &mdash; which is why the new field has to
+go at the end.</p>
+
+<h3>What a host-visible field costs here</h3>
+
+<p><code>to_payload</code> runs once per scheduler step, on the thread that launches the next
+forward. On a decode step that is once per generated token per request, so anything measured
+in "per batch" here is effectively "per token" for latency purposes. That is the constraint
+behind the design below: the report must be a value that already exists.</p>
+
+<h2 id="motivation">3. Root cause / motivation</h2>
+
+<p>The issue states it directly:</p>
+
+<blockquote>
+<p>Current implementation uses a polling mechanism and a watch-based communicator to query
+load from the scheduler. However, this is flexible and elegant.</p>
+<ul>
+<li>Implement a piggyback load reporting mechanism, in which load information is carried through restreaming token messages.</li>
+<li>Also keep the watching mode, always storing the latest load information in http worker for external query.</li>
+</ul>
+</blockquote>
+
+<p>The gap with poll and watch alone:</p>
+
+<ol>
+<li><strong>A reader must know where to look.</strong> Both paths terminate in a shared-memory
+file, or a dedicated PUB socket that has to be advertised, bound, and subscribed to. A
+consumer that already receives the token stream &mdash; the tokenizer manager, a
+multi-tokenizer worker, an embedded frontend &mdash; has to open a second channel to learn
+the load of the very scheduler it is reading tokens from.</li>
+<li><strong>Freshness costs a poll.</strong> The DP controller throttles
+<code>refresh_load_budget</code> to one shared-memory read per 20&nbsp;ms precisely because
+reading more often is wasted work (<code>data_parallel_controller.py:399</code>). Between
+reads it guesses, with a speculative <code>+1</code> per dispatch. A reading that arrives with
+the tokens needs no poll at all.</li>
+<li><strong>The engine already pays for the value.</strong> <code>publish_load_snapshot</code>
+walks the queues and builds a full snapshot on a schedule. Two sinks already reuse that one
+snapshot rather than walking again. A third sink that reuses it is free.</li>
+</ol>
+
+<div class="note">
+<p><strong>History.</strong> PR #11469 ("DP: support piggyback server load report") landed an
+earlier version of this and <strong>removed the watch thread</strong>, which the issue
+explicitly asked to keep. The load reporting subsystem has since been rebuilt around
+<code>LoadSnapshot</code> + <code>SchedulerLoadInquirer</code> + <code>SchedulerLoadPublisher</code>,
+and the piggyback field is gone from the tree: <code>BatchTokenIDOutput</code> has no
+<code>load</code> field on <code>main</code>, and nothing matching <code>piggyback.*load</code>
+exists under <code>python/sglang/srt/managers/</code>. This branch reintroduces it additively,
+on top of the current subsystem, with the watch path untouched.</p>
+</div>
+
+<h2 id="before">4. Code walkthrough &mdash; before</h2>
+
+<h3><code>python/sglang/srt/managers/scheduler.py:1014</code> (on <code>main</code>)</h3>
+
+<pre><code>    <span class="kw">def</span> publish_load_snapshot(self, force: bool = False):
+        <span class="str">"""Returns the LoadSnapshot it published, or None when disabled,
+        throttled, or failed &mdash; so co-located sinks (the router-facing load
+        publisher) can reuse it instead of walking the queues again."""</span>
+        writer = self.load_snapshot_writer
+        <span class="kw">if</span> writer <span class="kw">is</span> None:
+            <span class="kw">return</span> None
+        <span class="kw">if not</span> force:
+            writer.publish_counter += 1
+            <span class="kw">if</span> writer.publish_counter &lt; writer.publish_interval:
+                <span class="kw">return</span> None
+        writer.publish_counter = 0
+        <span class="kw">try</span>:
+            load = self.load_inquirer.get_loads()
+            writer.write(load)
+            <span class="kw">return</span> load
+        <span class="kw">except</span> Exception <span class="kw">as</span> e:
+            logger.warning(<span class="str">"load snapshot publish failed: %s"</span>, e)
+            <span class="kw">return</span> None
+</code></pre>
+
+<p>This is the watch path's single producer. Two things matter for the design:</p>
+<ul>
+<li><code>self.load_inquirer.get_loads()</code> is the expensive call. It sums
+<code>req.seqlen</code> over every waiting queue and, in prefill mode, over the bootstrap queue
+too (<code>scheduler_components/load_inquirer.py:91</code> and <code>:139</code>) &mdash; O(queue)
+per call. Both existing sinks go out of their way to avoid calling it twice; a comment at
+<code>scheduler.py:517</code> exists only to bound its cost on the stalled no-batch path.</li>
+<li>It <strong>returns</strong> the snapshot instead of keeping it, so co-located sinks can
+reuse it. That return value is the hook this branch uses.</li>
+</ul>
+
+<h3><code>python/sglang/srt/managers/scheduler.py:6695</code> (unchanged by this branch)</h3>
+
+<pre><code>        force_publish = batch.forward_mode.is_extend() <span class="kw">or</span> batch.forward_mode.is_idle()
+        snapshot = self.publish_load_snapshot(force=force_publish)
+        <span class="com"># Router-facing gauge on the dedicated PUB socket, reusing the</span>
+        <span class="com"># snapshot above rather than walking the queues again.</span>
+        self.load_publisher.publish_load_stat(
+            self.load_inquirer.get_loads,
+            force=force_publish,
+            snapshot=snapshot,
+        )
+</code></pre>
+
+<p>The publish runs at the top of <code>process_batch_result</code>, <strong>before</strong> the
+batch result processors call <code>stream_output</code>. So on any step that publishes, the
+snapshot is already in hand by the time the step's output payload is built.</p>
+
+<h3><code>python/sglang/srt/managers/io_struct.py:1949</code> (on <code>main</code>)</h3>
+
+<pre><code><span class="kw">class</span> BatchTokenIDOutput(BaseBatchReq, kw_only=True):
+    <span class="com"># http_worker_ipcs: by row, the route the row carries, else None to use its</span>
+    <span class="com"># stored DetokenizeHeader's. Every row carries one under OutputSink.TOKENIZER,</span>
+    <span class="com"># finished rows under DETOKENIZER, none under RUST; the field is None when no</span>
+    <span class="com"># row carries one, except on an idle TOKENIZER batch, which sends [].</span>
+
+    <span class="com"># The finish reason</span>
+    finished_reasons: List[Optional[FinishReasonDict]]
+</code></pre>
+
+<p>Every field is a <strong>per-row parallel array</strong>: <code>finished_reasons[i]</code>,
+<code>completion_tokens[i]</code>, and so on describe request <code>i</code>. There is no
+batch-level field on the struct. That shape is load-bearing for the multi-tokenizer router
+(see below), and a scheduler-level gauge does not fit it.</p>
+
+<h3><code>python/sglang/srt/managers/multi_tokenizer_mixin.py:273</code> (on <code>main</code>)</h3>
+
+<pre><code>    split_fields = {
+        field.name: _extract_field_by_index(
+            output,
+            field.name,
+            i,
+            check_length=field.name <span class="kw">not in</span> _UNCHECKED_LENGTH_FIELDS,
+        )
+        <span class="kw">for</span> field <span class="kw">in</span> _cached_output_fields(type(output))
+        <span class="kw">if</span> field.name <span class="kw">not in</span> _NOT_SPLIT_FIELDS
+    }
+</code></pre>
+
+<p>With <code>--tokenizer-worker-num &gt; 1</code>, one output batch is split per destination
+worker. This comprehension walks <strong>every</strong> struct field and indexes into it. A new
+field that is not a per-row list would be sliced as one &mdash; <code>len(report)</code> raises
+<code>TypeError</code> &mdash; unless it is named in <code>_NOT_SPLIT_FIELDS</code>. This is the
+trap a batch-level field has to step around.</p>
+
+<h3><code>python/sglang/srt/managers/load_snapshot.py:221</code> (on <code>main</code>)</h3>
+
+<pre><code><span class="kw">class</span> LoadSnapshot(msgspec.Struct, omit_defaults=True):
+    <span class="str">"""Per-DP-rank load metrics: the SHM/zmq wire format and the /v1/loads source."""</span>
+
+    timestamp: float = 0.0
+    dp_rank: int = 0
+    num_running_reqs: int = 0
+</code></pre>
+
+<p><code>LoadSnapshot</code> has about forty fields plus five nested sub-structs, is map-encoded
+(field names on the wire), and is sized for a 16&nbsp;KB shared-memory slot. It is the right
+payload for a file written every fifteen decode steps and the wrong one for a message sent
+every step.</p>
+
+<h2 id="after">5. Code walkthrough &mdash; after</h2>
+
+<h3><code>python/sglang/srt/managers/io_struct.py:1949</code> &mdash; the carrier</h3>
+
+<pre><code><span class="kw">class</span> LoadReport(
+    msgspec.Struct,
+    array_like=True,  <span class="com"># type: ignore[call-arg]</span>
+    frozen=True,  <span class="com"># type: ignore[call-arg]</span>
+    gc=False,  <span class="com"># type: ignore[call-arg]</span>
+):
+    <span class="str">"""One scheduler's load, piggybacked on its generation output batches.
+    ...
+    """</span>
+
+    <span class="com"># The reporting scheduler's DP rank, and ``time.time()`` when it read its</span>
+    <span class="com"># queues: a consumer ages a report by it and drops one it has already seen.</span>
+    dp_rank: int = 0
+    timestamp: float = 0.0
+    num_running_reqs: int = 0
+    <span class="com"># Requests queued for prefill, in every queue the deployment mode has.</span>
+    num_waiting_reqs: int = 0
+    num_used_tokens: int = 0  <span class="com"># KV tokens in use</span>
+    num_total_tokens: int = 0  <span class="com"># KV tokens in use plus queued requests' tokens</span>
+    num_waiting_uncached_tokens: int = 0  <span class="com"># Uncached prompt tokens awaiting prefill</span>
+    max_total_num_tokens: int = 0  <span class="com"># KV capacity; 0 when unknown</span>
+    max_running_requests: int = 0  <span class="com"># Scheduler running-request limit</span>
+</code></pre>
+
+<p>Decisions, in order of how much they matter:</p>
+
+<ul>
+<li><strong>A new compact struct, not <code>LoadSnapshot</code>.</strong> Nine scalars encode to
+roughly twenty msgpack bytes; the snapshot would be hundreds, map-encoded, on a message sent
+every step. The field set is not arbitrary: <code>dp_rank</code>, <code>timestamp</code>,
+<code>num_running_reqs</code>, <code>num_waiting_reqs</code> and <code>num_total_tokens</code> are
+exactly what <code>DPBudget.update_budget</code> consumes today
+(<code>data_parallel_controller.py:136</code>), and the remaining four are the
+<code>LoadStat</code> prefix that a load-aware router already decodes
+(<code>scheduler_components/load_publisher.py:71</code>). A consumer of either existing path can
+therefore be fed from this one without new fields.</li>
+<li><strong><code>msgspec.Struct</code>, not a dataclass.</strong> Required for new data
+containers by the contribution guide, and the only option that round-trips over the msgpack
+IPC without a <code>PickleWrapper</code> hop.</li>
+<li><strong><code>array_like=True</code>.</strong> Matches the containing structs, so the nested
+value is a positional array rather than a map of field names. The cost is that fields may only
+be appended; the benefit is that nine ints cost nine msgpack scalars and nothing else.</li>
+<li><strong><code>frozen=True</code>.</strong> The same report object is handed to every
+sub-batch when the multi-tokenizer router splits a batch. Freezing makes that sharing provably
+safe instead of conventionally safe.</li>
+<li><strong><code>gc=False</code>.</strong> Every field is a scalar, so the struct can never be
+part of a reference cycle and does not need to be GC-tracked. <code>LoadStat</code> does the
+same, for the same reason: these are allocated on the hot path.</li>
+<li><strong>Every field has a default.</strong> A report encoded by a producer that knew fewer
+fields still decodes.</li>
+<li><strong>It is not a <code>BaseReq</code>/<code>BaseBatchReq</code> subclass</strong>, and its
+name does not end in <code>Req</code>/<code>Input</code>/<code>Output</code>, so
+<code>io_struct._check_all_req_types()</code> correctly leaves it alone: it is never sent as a
+top-level IPC message, only nested.</li>
+</ul>
+
+<h3><code>python/sglang/srt/managers/io_struct.py:2092</code> and <code>:2183</code> &mdash; the field</h3>
+
+<pre><code>    <span class="com"># The sending scheduler's load (``SGLANG_ENABLE_PIGGYBACK_LOAD_REPORT``),</span>
+    <span class="com"># None when the feature is off or no snapshot has been published yet. Keep</span>
+    <span class="com"># it last: the field is appended positionally (see LoadReport).</span>
+    load: Optional[LoadReport] = None
+</code></pre>
+
+<p>Appended as the <strong>last</strong> field of <code>BatchTokenIDOutput</code>, and the same on
+<code>BatchStrOutput</code> at <code>:2183</code>. Because both structs are <code>array_like</code>,
+the position is the contract:</p>
+<ul>
+<li>a decoder that predates the field reads a one-element-longer array and ignores the trailing element;</li>
+<li>a decoder that postdates a producer reads a one-element-shorter array and fills the <code>None</code> default.</li>
+</ul>
+<p>This is msgspec's documented schema-evolution rule for array-like structs, and
+<code>test_the_field_is_last_on_both_output_structs</code> pins the "last" half of it so a later
+field cannot be inserted ahead of <code>load</code> and silently shift every position after
+it.</p>
+
+<h3><code>python/sglang/srt/managers/load_snapshot.py:325</code> &mdash; the projection</h3>
+
+<pre><code>    <span class="kw">def</span> to_report(self) -&gt; LoadReport:
+        <span class="str">"""The compact projection piggybacked on generation output batches.
+
+        A pure projection: the scheduler calls it on the snapshot it just
+        published, so the piggyback sink costs no second walk of the queues.
+        Only fields a request router balances on, so the hot per-batch message
+        grows by a short array of scalars rather than the whole snapshot.
+        """</span>
+        <span class="kw">return</span> LoadReport(
+            dp_rank=self.dp_rank,
+            timestamp=self.timestamp,
+            ...
+        )
+</code></pre>
+
+<p>The projection lives next to the snapshot's own field declarations, as a sibling of
+<code>to_dict()</code>, so a field added to the snapshot is one scroll away from the code that
+decides whether the piggyback carries it. It is nine attribute reads and one allocation &mdash;
+no queue walk, no system call.</p>
+
+<h3><code>python/sglang/srt/managers/scheduler.py:1028</code> &mdash; where the value comes from</h3>
+
+<pre><code>        <span class="kw">try</span>:
+            load = self.load_inquirer.get_loads()
+            writer.write(load)
+            self.output_streamer.update_load_report(load)
+            <span class="kw">return</span> load
+</code></pre>
+
+<p>One line, inside the existing publisher. This is the whole answer to "where does the value
+come from and how stale can it be":</p>
+<ul>
+<li><strong>Source.</strong> The piggybacked report is always a projection of the snapshot the
+watch path just wrote. It is never computed for the piggyback. The O(queue)
+<code>get_loads()</code> call count is byte-for-byte unchanged by this branch.</li>
+<li><strong>Placement.</strong> Inside <code>publish_load_snapshot</code> rather than at its three
+call sites, because the piggyback has no throttle of its own: it carries whatever was published
+last, so it belongs where the publish happens. The two existing sinks keep consuming the return
+value as before.</li>
+<li><strong>Why it is a delegate.</strong> <code>Scheduler</code> is governed by the
+<code>large-class-style</code> skill: this statement constructs nothing and computes nothing, it
+threads one collaborator's result into another collaborator's method, which is the "coordinate"
+form that skill allows.</li>
+</ul>
+
+<h3><code>.../scheduler_components/output_streamer.py:109</code> &mdash; the state</h3>
+
+<pre><code>    output_sink: OutputSink = field(init=False)
+    <span class="com"># The load piggybacked on every generation batch streamed from here, and</span>
+    <span class="com"># whether anything refreshes it. None keeps the field off the payload: the</span>
+    <span class="com"># feature is off, or no snapshot has been published yet.</span>
+    load_report: Optional[LoadReport] = None
+    piggyback_load: bool = field(init=False)
+
+    <span class="kw">def</span> __post_init__(self, skip_tokenizer_init: bool) -&gt; None:
+        self.piggyback_load = envs.SGLANG_ENABLE_PIGGYBACK_LOAD_REPORT.get()
+</code></pre>
+
+<p>The flag is read once per process, in <code>__post_init__</code>, and cached on the instance
+&mdash; not at module scope, which would add a module-level runtime global of the kind
+<code>sglang-runtime-context</code> asks you to avoid, and not per batch.</p>
+
+<h3><code>.../scheduler_components/output_streamer.py:241</code> &mdash; the gate</h3>
+
+<pre><code>    <span class="kw">def</span> update_load_report(self, snapshot: Optional[LoadSnapshot]) -&gt; None:
+        <span class="str">"""Refresh the load piggybacked on the batches streamed from here.
+        ...
+        """</span>
+        <span class="kw">if not</span> self.piggyback_load <span class="kw">or</span> snapshot <span class="kw">is</span> None:
+            <span class="kw">return</span>
+        self.load_report = snapshot.to_report()
+</code></pre>
+
+<p>The disabled case is the first branch and returns immediately, so a default server pays one
+boolean test per publish &mdash; not per batch, and not per token. <code>snapshot is None</code>
+(a throttled or failed publish) keeps the previous report instead of clearing it: clearing
+would make the field flicker on and off fifteen times more often than it carries data, and a
+consumer would have to treat "absent" as both "disabled" and "throttled".</p>
+
+<h3><code>.../scheduler_components/output_streamer.py:358</code> and <code>:1021</code> &mdash; the attach</h3>
+
+<pre><code>        payload = acc.to_payload(
+            dp_rank=get_parallel().dp_rank,
+            is_idle_batch=is_idle_batch,
+            load=self.load_report,
+        )
+</code></pre>
+
+<pre><code>            dp_ranks=dp_ranks,
+            <span class="com"># Batch-level, not per row: the scheduler's load when it streamed</span>
+            <span class="com"># this batch. None on the common path, which keeps the wire</span>
+            <span class="com"># payload unchanged.</span>
+            load=load,
+        )
+</code></pre>
+
+<p>Passed as a keyword rather than assigned onto the payload afterwards, so the struct is still
+constructed once, fully, in one place.</p>
+
+<p>Note which batches this covers. <code>to_payload</code> returns a payload when the batch has
+rows <strong>or</strong> when <code>is_idle_batch</code> is set. A fully idle attention-DP rank
+streams a row-less heartbeat batch (<code>batch_result_processor.py:1317</code>), so a drained
+rank's zero load still reaches the frontend through this path &mdash; which is the case a router
+most needs and the one an in-flight counter gets wrong.</p>
+
+<h3><code>python/sglang/srt/managers/detokenizer_manager.py:472</code> &mdash; the hop</h3>
+
+<pre><code>            dp_ranks=recv_obj.dp_ranks,
+            <span class="com"># Batch-level, so it rides through unchanged; an idle batch has no</span>
+            <span class="com"># row to decode and carries only this (see io_struct.LoadReport).</span>
+            load=recv_obj.load,
+        )
+</code></pre>
+
+<p>The detokenizer rebuilds the batch as a <code>BatchStrOutput</code>; the report is copied
+across unchanged. It is already handling row-less idle batches
+(<code>output_strs = ... if len(recv_obj.rids) &gt; 0 else []</code>), so a heartbeat batch
+carrying only a report needs nothing new.</p>
+
+<h3><code>python/sglang/srt/managers/multi_tokenizer_mixin.py:268</code>, <code>:297</code>, <code>:327</code> &mdash; the split</h3>
+
+<pre><code>        <span class="str">"pooled_hidden_states"</span>,
+        <span class="com"># Batch-level: one report describes the scheduler, not a row, so every</span>
+        <span class="com"># group gets the same one (see io_struct.LoadReport).</span>
+        <span class="str">"load"</span>,
+</code></pre>
+
+<pre><code>        split_fields.update(_extract_output_ids_by_indices(output, [i]))
+        split_fields[<span class="str">"load"</span>] = output.load
+</code></pre>
+
+<pre><code>        load=output.load,
+</code></pre>
+
+<p><code>_NOT_SPLIT_FIELDS</code> keeps the generic per-row slicer away from the field, and each
+of the two split constructors then copies it whole. Without the first part the splitter would
+call <code>len()</code> on a <code>LoadReport</code>; without the second, the report would be
+dropped for every deployment running more than one tokenizer worker.
+<code>test_split_copies_the_piggybacked_load_to_every_group</code> covers both.</p>
+
+<h3><code>python/sglang/srt/environ.py:793</code> &mdash; the switch</h3>
+
+<pre><code>    SGLANG_ENABLE_PIGGYBACK_LOAD_REPORT = EnvBool(False)
+</code></pre>
+
+<p>An env var rather than a CLI flag, per <code>env-var-conventions</code> rule 6: the knob is an
+expert toggle for a mechanism whose consumers are not in the tree yet, not something a
+deployment is expected to flip. If and when sgl-router reads the report, the right move is a
+<code>--enable-piggyback-load-report</code> flag plus a <code>_DEPRECATED_ENVS</code> entry
+pointing at it, which is the migration that rule describes.</p>
+
+<div class="caution">
+<p><strong>This default is an assumption, not a maintainer instruction.</strong> The issue does
+not say, and the one merged attempt (#11469) had no flag at all. <code>False</code> is the
+conservative choice because it leaves every byte on the wire exactly as it is today.</p>
+</div>
+
+<h2 id="flowcharts">6. Flowcharts</h2>
+
+<figure>
+<svg viewBox="0 0 920 580" role="img" aria-labelledby="d1t d1d" xmlns="http://www.w3.org/2000/svg">
+  <title id="d1t">The three load paths from one scheduler to a router and the dp-controller</title>
+  <desc id="d1d">A single get_loads call at the top feeds publish_load_snapshot, which fans out
+  into three lanes. The left lane is the shared-memory watch write that the poll path reads and
+  serves at GET /v1/loads. The middle lane is the ZMQ PUB LoadStat socket a router subscribes
+  to. The right lane, new in this branch, projects the same snapshot to a LoadReport that the
+  output streamer attaches to token batches, which the detokenizer copies and the tokenizer
+  manager receives. A dashed arrow marks the unimplemented consumer.</desc>
+  <defs>
+    <marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#59636e"/>
+    </marker>
+    <marker id="a1n" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#2b6cb0"/>
+    </marker>
+  </defs>
+  <style>
+    .bx { fill: #f6f8fa; stroke: #d1d9e0; stroke-width: 1.5; }
+    .bxn { fill: #e8f4ff; stroke: #2b6cb0; stroke-width: 2; }
+    .bxt { fill: #fff4e5; stroke: #b7791f; stroke-width: 1.5; stroke-dasharray: 5 3; }
+    .hd { fill: #1f2328; stroke: #59636e; stroke-width: 1.5; }
+    .hdn { fill: #2b6cb0; stroke: #2b6cb0; stroke-width: 1.5; }
+    .t { font: 12px -apple-system, "Segoe UI", Helvetica, sans-serif; fill: #1f2328; }
+    .tm { font: 11px -apple-system, "Segoe UI", Helvetica, sans-serif; fill: #59636e; }
+    .th { font: bold 12px -apple-system, "Segoe UI", Helvetica, sans-serif; fill: #ffffff; }
+    .ln { stroke: #59636e; stroke-width: 1.6; fill: none; }
+    .lnn { stroke: #2b6cb0; stroke-width: 2; fill: none; }
+    .lnt { stroke: #b7791f; stroke-width: 1.6; fill: none; stroke-dasharray: 5 3; }
+  </style>
+
+  <rect class="bx" x="260" y="14" width="400" height="46" rx="5"/>
+  <text class="t" x="460" y="34" text-anchor="middle">SchedulerLoadInquirer.get_loads()</text>
+  <text class="tm" x="460" y="50" text-anchor="middle">O(queue) — the only walk of the waiting queues</text>
+
+  <line class="ln" x1="460" y1="60" x2="460" y2="86" marker-end="url(#a1)"/>
+
+  <rect class="bx" x="240" y="88" width="440" height="46" rx="5"/>
+  <text class="t" x="460" y="108" text-anchor="middle">Scheduler.publish_load_snapshot()</text>
+  <text class="tm" x="460" y="124" text-anchor="middle">forced on extend / idle, else every Nth decode step (N = 15)</text>
+
+  <path class="ln" d="M 460 134 L 460 152 L 135 152 L 135 168" marker-end="url(#a1)"/>
+  <path class="ln" d="M 460 134 L 460 168" marker-end="url(#a1)"/>
+  <path class="lnn" d="M 460 134 L 460 152 L 790 152 L 790 168" marker-end="url(#a1n)"/>
+
+  <rect class="hd" x="20" y="170" width="230" height="26" rx="4"/>
+  <text class="th" x="135" y="188" text-anchor="middle">WATCH (shared memory)</text>
+  <rect class="hd" x="345" y="170" width="230" height="26" rx="4"/>
+  <text class="th" x="460" y="188" text-anchor="middle">WATCH (router socket)</text>
+  <rect class="hdn" x="675" y="170" width="230" height="26" rx="4"/>
+  <text class="th" x="790" y="188" text-anchor="middle">PIGGYBACK (this branch)</text>
+
+  <line class="ln" x1="135" y1="196" x2="135" y2="216" marker-end="url(#a1)"/>
+  <line class="ln" x1="460" y1="196" x2="460" y2="216" marker-end="url(#a1)"/>
+  <line class="lnn" x1="790" y1="196" x2="790" y2="216" marker-end="url(#a1n)"/>
+
+  <rect class="bx" x="20" y="218" width="230" height="52" rx="5"/>
+  <text class="t" x="135" y="238" text-anchor="middle">ShmLoadSnapshotWriter</text>
+  <text class="tm" x="135" y="256" text-anchor="middle">one 16 KB slot per DP rank</text>
+
+  <rect class="bx" x="345" y="218" width="230" height="52" rx="5"/>
+  <text class="t" x="460" y="238" text-anchor="middle">SchedulerLoadPublisher</text>
+  <text class="tm" x="460" y="256" text-anchor="middle">ZMQ PUB, LoadStat, opt-in</text>
+
+  <rect class="bxn" x="675" y="218" width="230" height="52" rx="5"/>
+  <text class="t" x="790" y="238" text-anchor="middle">SchedulerOutputStreamer</text>
+  <text class="tm" x="790" y="256" text-anchor="middle">load_report = snapshot.to_report()</text>
+
+  <line class="ln" x1="135" y1="270" x2="135" y2="296" marker-end="url(#a1)"/>
+  <line class="ln" x1="460" y1="270" x2="460" y2="340" marker-end="url(#a1)"/>
+  <line class="lnn" x1="790" y1="270" x2="790" y2="296" marker-end="url(#a1n)"/>
+  <text class="tm" x="470" y="310">ZMQ SUB</text>
+  <text class="tm" x="800" y="290">BatchTokenIDOutput.load</text>
+
+  <rect class="bx" x="20" y="298" width="230" height="52" rx="5"/>
+  <text class="t" x="135" y="318" text-anchor="middle">POLL: reader.read_all()</text>
+  <text class="tm" x="135" y="336" text-anchor="middle">TokenizerManager and DPBudget</text>
+
+  <rect class="bxn" x="675" y="298" width="230" height="52" rx="5"/>
+  <text class="t" x="790" y="318" text-anchor="middle">DetokenizerManager</text>
+  <text class="tm" x="790" y="336" text-anchor="middle">copies load onto BatchStrOutput</text>
+
+  <line class="ln" x1="135" y1="350" x2="135" y2="378" marker-end="url(#a1)"/>
+  <line class="lnn" x1="790" y1="350" x2="790" y2="378" marker-end="url(#a1n)"/>
+
+  <rect class="bx" x="20" y="380" width="230" height="44" rx="5"/>
+  <text class="t" x="135" y="407" text-anchor="middle">GET /v1/loads</text>
+
+  <rect class="bxn" x="675" y="380" width="230" height="44" rx="5"/>
+  <text class="t" x="790" y="400" text-anchor="middle">TokenizerManager</text>
+  <text class="tm" x="790" y="416" text-anchor="middle">receives batch.load</text>
+
+  <rect class="bx" x="345" y="340" width="230" height="44" rx="5"/>
+  <text class="t" x="460" y="367" text-anchor="middle">sgl-router load subscriber</text>
+
+  <path class="ln" d="M 135 424 L 135 470 L 420 470 L 420 492" marker-end="url(#a1)"/>
+  <path class="ln" d="M 460 384 L 460 492" marker-end="url(#a1)"/>
+  <path class="lnt" d="M 790 424 L 790 470 L 500 470 L 500 492" marker-end="url(#a1)"/>
+  <text class="tm" x="560" y="462">not implemented (see §7)</text>
+
+  <rect class="bx" x="240" y="494" width="440" height="52" rx="5"/>
+  <text class="t" x="460" y="514" text-anchor="middle">sgl-router / DataParallelController</text>
+  <text class="tm" x="460" y="532" text-anchor="middle">pick the replica or DP rank for the next request</text>
+</svg>
+<figcaption><strong>Diagram 1.</strong> The three load paths, side by side, from one scheduler
+to a router and the dp-controller. Blue is new in this branch; the dashed arrow is specified
+but not built.</figcaption>
+</figure>
+
+<p><strong>Reading it.</strong> All three paths start from the same expensive call,
+<code>get_loads()</code>, at the top. The <strong>watch</strong> path is the scheduler pushing: it
+writes a full <code>LoadSnapshot</code> into its shared-memory slot and, when
+<code>--load-publish-endpoint</code> is set, a trimmed <code>LoadStat</code> onto a dedicated PUB
+socket. The <strong>poll</strong> path is a reader pulling from that slot &mdash; the tokenizer
+manager on an HTTP <code>GET /v1/loads</code>, or the DP controller before a dispatch. The
+<strong>piggyback</strong> path (blue) is new: the same snapshot is projected to a
+<code>LoadReport</code> and handed to the output streamer, which attaches it to the token
+batches already flowing to the detokenizer and on to the tokenizer manager. Note that nothing
+on the piggyback lane calls <code>get_loads()</code> &mdash; it feeds entirely off the watch
+path's snapshot.</p>
+
+<figure>
+<svg viewBox="0 0 760 650" role="img" aria-labelledby="d2t d2d" xmlns="http://www.w3.org/2000/svg">
+  <title id="d2t">One output message's lifecycle: where the load value is attached and read</title>
+  <desc id="d2d">A vertical sequence for one scheduler step. process_batch_result calls
+  publish_load_snapshot first. If the publish is due, get_loads runs once, the snapshot goes to
+  the watch writer and to update_load_report, which projects it to a report. If the publish is
+  throttled the previous report is kept. Then stream_output builds the payload with the report
+  attached as the last positional field, the detokenizer copies it onto the string output, and
+  the tokenizer manager receives it. The final step, storing and serving it, is not
+  implemented.</desc>
+  <defs>
+    <marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#59636e"/>
+    </marker>
+  </defs>
+  <style>
+    .b2 { fill: #f6f8fa; stroke: #d1d9e0; stroke-width: 1.5; }
+    .b2n { fill: #e8f4ff; stroke: #2b6cb0; stroke-width: 2; }
+    .b2t { fill: #fff4e5; stroke: #b7791f; stroke-width: 1.5; stroke-dasharray: 5 3; }
+    .x { font: 12px -apple-system, "Segoe UI", Helvetica, sans-serif; fill: #1f2328; }
+    .xm { font: 11px -apple-system, "Segoe UI", Helvetica, sans-serif; fill: #59636e; }
+    .xb { font: bold 11px -apple-system, "Segoe UI", Helvetica, sans-serif; fill: #2b6cb0; }
+    .l2 { stroke: #59636e; stroke-width: 1.6; fill: none; }
+  </style>
+
+  <rect class="b2" x="100" y="12" width="560" height="42" rx="5"/>
+  <text class="x" x="380" y="31" text-anchor="middle">step k: forward completes → Scheduler.process_batch_result</text>
+  <text class="xm" x="380" y="47" text-anchor="middle">scheduler.py:6695</text>
+
+  <line class="l2" x1="380" y1="54" x2="380" y2="78" marker-end="url(#a2)"/>
+
+  <rect class="b2" x="100" y="80" width="560" height="42" rx="5"/>
+  <text class="x" x="380" y="99" text-anchor="middle">publish_load_snapshot(force = is_extend() or is_idle())</text>
+  <text class="xm" x="380" y="115" text-anchor="middle">scheduler.py:1014</text>
+
+  <path class="l2" d="M 380 122 L 380 140 L 200 140 L 200 160" marker-end="url(#a2)"/>
+  <path class="l2" d="M 380 122 L 380 140 L 560 140 L 560 160" marker-end="url(#a2)"/>
+  <text class="xm" x="120" y="136">publish due</text>
+  <text class="xm" x="580" y="136">throttled / off / failed</text>
+
+  <rect class="b2n" x="40" y="162" width="320" height="106" rx="5"/>
+  <text class="x" x="200" y="182" text-anchor="middle">get_loads() — the only queue walk</text>
+  <text class="xm" x="200" y="200" text-anchor="middle">writer.write(snapshot) → WATCH, unchanged</text>
+  <text class="xm" x="200" y="218" text-anchor="middle">update_load_report(snapshot)</text>
+  <text class="xm" x="200" y="236" text-anchor="middle">load_report = snapshot.to_report()</text>
+  <text class="xb" x="200" y="256" text-anchor="middle">age of the report: 0 steps</text>
+
+  <rect class="b2" x="400" y="162" width="320" height="106" rx="5"/>
+  <text class="x" x="560" y="182" text-anchor="middle">returns None</text>
+  <text class="xm" x="560" y="200" text-anchor="middle">load_report keeps the value from the</text>
+  <text class="xm" x="560" y="218" text-anchor="middle">last step that published (k − j)</text>
+  <text class="xb" x="560" y="248" text-anchor="middle">age: j &lt; publish interval (≤ 14 decode steps)</text>
+
+  <path class="l2" d="M 200 268 L 200 290 L 380 290 L 380 310" marker-end="url(#a2)"/>
+  <path class="l2" d="M 560 268 L 560 290 L 380 290" marker-end="url(#a2)"/>
+
+  <rect class="b2" x="100" y="312" width="560" height="42" rx="5"/>
+  <text class="x" x="380" y="331" text-anchor="middle">stream_output → to_payload(dp_rank, is_idle_batch, load=load_report)</text>
+  <text class="xm" x="380" y="347" text-anchor="middle">output_streamer.py:358 — a payload is built for a row-less idle batch too</text>
+
+  <line class="l2" x1="380" y1="354" x2="380" y2="378" marker-end="url(#a2)"/>
+
+  <rect class="b2n" x="100" y="380" width="560" height="52" rx="5"/>
+  <text class="x" x="380" y="400" text-anchor="middle">BatchTokenIDOutput(..., load=&lt;report or None&gt;)</text>
+  <text class="xm" x="380" y="416" text-anchor="middle">msgpack array: ["BatchTokenIDOutput", field 0, ..., load]</text>
+  <text class="xb" x="380" y="429" text-anchor="middle">load is the LAST element — append-only</text>
+
+  <line class="l2" x1="380" y1="432" x2="380" y2="456" marker-end="url(#a2)"/>
+
+  <rect class="b2" x="100" y="458" width="560" height="42" rx="5"/>
+  <text class="x" x="380" y="477" text-anchor="middle">DetokenizerManager: decode token ids, copy load across</text>
+  <text class="xm" x="380" y="493" text-anchor="middle">detokenizer_manager.py:472 → BatchStrOutput</text>
+
+  <line class="l2" x1="380" y1="500" x2="380" y2="524" marker-end="url(#a2)"/>
+
+  <rect class="b2" x="100" y="526" width="560" height="42" rx="5"/>
+  <text class="x" x="380" y="545" text-anchor="middle">TokenizerManager._handle_batch_output receives batch.load</text>
+  <text class="xm" x="380" y="561" text-anchor="middle">tokenizer_manager.py:3974</text>
+
+  <line class="l2" x1="380" y1="568" x2="380" y2="592" marker-end="url(#a2)"/>
+
+  <rect class="b2t" x="100" y="594" width="560" height="46" rx="5"/>
+  <text class="x" x="380" y="614" text-anchor="middle">SPECIFIED, NOT BUILT</text>
+  <text class="xm" x="380" y="630" text-anchor="middle">store the newest report per dp_rank; serve it to the router</text>
+</svg>
+<figcaption><strong>Diagram 2.</strong> One output message's lifecycle, showing exactly where
+the load value is attached (the <code>to_payload</code> keyword) and where it is read (the
+detokenizer's copy, then the tokenizer manager).</figcaption>
+</figure>
+
+<p><strong>Reading it.</strong> Follow one scheduler step. The publish happens first, at the top
+of <code>process_batch_result</code>, and it is the <em>only</em> place the queues are walked. If
+the publish is due, the snapshot goes to the watch path's writer and, in the same
+<code>try</code>, to the output streamer as a projected report. If it is not due, the streamer
+keeps the report from whichever earlier step published, so the field is never absent just
+because this step was throttled. Only then does <code>stream_output</code> build the payload,
+with the report attached as a keyword. From there the report is pure pass-through: the
+detokenizer copies it onto the <code>BatchStrOutput</code>, and the tokenizer manager receives
+it. The last step &mdash; storing and serving it &mdash; is the consumer half, which this branch
+does not build.</p>
+
+<h3>Staleness bound</h3>
+
+<p>The report attached to a batch is the newest snapshot the scheduler published. Publishes
+happen at:</p>
+
+<table>
+<tr><th>Trigger</th><th>Frequency</th><th>Code</th></tr>
+<tr><td>Extend (prefill) step</td><td>every such step, forced</td><td><code>scheduler.py:6695</code></td></tr>
+<tr><td>Idle attention-DP batch</td><td>every such step, forced</td><td><code>scheduler.py:6695</code></td></tr>
+<tr><td>Decode step</td><td>every <code>--load-snapshot-publish-interval</code> steps (default <strong>15</strong>)</td><td><code>scheduler.py:6695</code></td></tr>
+<tr><td>No-batch stall (queues parked)</td><td>at most once per <code>LOAD_STALL_REFRESH_S</code> = 0.05 s</td><td><code>scheduler.py:6932</code></td></tr>
+<tr><td>Fully idle</td><td>every idle loop iteration, forced</td><td><code>scheduler.py:6972</code></td></tr>
+</table>
+
+<p>So on a steady decode stream the bound is <strong>at most 14 decode steps</strong>, i.e.
+<code>14 &times; inter-token-latency</code>, and it resets to 0 on the publishing step and on
+every prefill. Two further caveats, both sub-step:</p>
+
+<ul>
+<li>The snapshot is taken <em>before</em> the step's results are processed, so the report does
+not include requests that this very step finished. That is one step of additional age, not
+more.</li>
+<li>A <code>get_loads()</code> that raises leaves the previous report in place and logs; the age
+is then unbounded until the next successful publish. The same is already true of the watch
+path's shared-memory slot, so a consumer must age a report by its <code>timestamp</code>
+regardless. That is what <code>timestamp</code> is for.</li>
+</ul>
+
+<div class="caution">
+<p>Do not quote a millisecond figure from this document: inter-token latency is model- and
+hardware-dependent and nothing here was measured on a GPU.
+<code>TODO: measure the end-to-end report age on an H100 before quoting a number.</code></p>
+</div>
+
+<h2 id="contract">7. Behavioural contract</h2>
+
+<h3>What callers may rely on</h3>
+<ul>
+<li>With <code>SGLANG_ENABLE_PIGGYBACK_LOAD_REPORT</code> unset or false, <code>load</code> is
+<code>None</code> on every <code>BatchTokenIDOutput</code> and <code>BatchStrOutput</code>. The
+only observable change is one extra <code>nil</code> element in the msgpack array, which costs
+one byte and is unavoidable for an <code>array_like</code> struct.</li>
+<li>With it on, <code>load</code> is either <code>None</code> (no snapshot published yet on this
+rank) or a <code>LoadReport</code> whose fields are a projection of a <code>LoadSnapshot</code>
+that was written to the watch path at the same instant. The two never disagree.</li>
+<li><code>load</code> is <strong>batch-level</strong>. It describes the scheduler, not row
+<code>i</code>. It carries no per-request information and must not be indexed.</li>
+<li><code>LoadReport.timestamp</code> is <code>time.time()</code> from the publishing scheduler,
+i.e. the same clock and the same value as <code>LoadSnapshot.timestamp</code> for that publish.
+A consumer may compare reports from one rank by it and must use it to age a reading.</li>
+<li><code>LoadReport.dp_rank</code> identifies the reporting scheduler. In an attention-DP
+deployment one batch comes from one rank, so one report describes one rank.</li>
+<li>Fields may be <strong>appended</strong> to <code>LoadReport</code>, and <code>load</code>
+stays the last field of both batch structs. A consumer must decode positionally and ignore
+trailing elements it does not know.</li>
+</ul>
+
+<h3>What callers may not rely on</h3>
+<ul>
+<li><strong>Not every batch carries a fresh report.</strong> A report may repeat across many
+batches (throttled publishes) and may be <code>None</code> on the first batches after startup.
+Treat it as a gauge, not an event stream.</li>
+<li><strong>Not a delivery guarantee.</strong> A row-less idle heartbeat batch is produced only
+by an attention-DP rank joining a collective, or by the idle path; a single-rank server that is
+completely idle sends no generation batch at all and so reports nothing through this path until
+traffic resumes. The watch path is what covers that case, which is one reason the issue insists
+on keeping it.</li>
+<li><strong>The Rust frontend does not forward it.</strong> With <code>SGLANG_RUST_SERVER=1</code>
+the payload goes through <code>RustServer.push_generation</code>, which builds its own positional
+header from named fields and does not carry <code>load</code>. The field is set on the payload
+but inert there.</li>
+</ul>
+
+<h3>Intentionally left unchanged</h3>
+<ul>
+<li><code>Scheduler.publish_load_snapshot</code>'s throttle, its callers, and its return value.</li>
+<li><code>ShmLoadSnapshotWriter</code> / <code>ShmLoadSnapshotReader</code> /
+<code>ZmqLoadSnapshotWriter</code> and the <code>LoadSnapshot</code> wire format. The snapshot
+gained <strong>no</strong> field; <code>to_report</code> is a method.</li>
+<li><code>TokenizerManager.get_loads</code> and <code>GET /v1/loads</code>.</li>
+<li><code>DataParallelController.refresh_load_budget</code> and <code>DPBudget</code>.</li>
+<li><code>SchedulerLoadPublisher</code> and the <code>LoadStat</code> PUB-socket contract, so no
+coordinated sgl-router release is needed.</li>
+<li>The whole of <code>sgl-router</code> and <code>rust/</code>. Not one byte.</li>
+</ul>
+
+<h3>Consumer side &mdash; specified, not implemented</h3>
+
+<p>Scope was deliberately limited to the producer. For the record, the consumer this design is
+built for:</p>
+
+<ol>
+<li><p><strong>Store it in the HTTP worker.</strong> In
+<code>TokenizerManager._handle_batch_output</code> (<code>tokenizer_manager.py:3974</code>),
+before the per-row loop, keep the newest report per rank:</p>
+<pre><code>    <span class="kw">if</span> (report := recv_obj.load) <span class="kw">is not</span> None:
+        self.piggyback_loads.offer(report)   <span class="com"># newest-by-timestamp per dp_rank</span>
+</code></pre>
+<p><code>_handle_batch_output</code> already tolerates <code>recv_obj.rids == []</code>, so a
+heartbeat batch needs no other change. <code>offer</code> must compare <code>timestamp</code> and
+keep the newer one: with several tokenizer workers, batches for one rank arrive at several
+processes and out of order.</p></li>
+
+<li><p><strong>Serve it.</strong> <code>GET /v1/loads</code> should keep returning the
+shared-memory snapshot as its base &mdash; that is the watch guarantee the issue asks for &mdash;
+and should <em>not</em> silently splice piggybacked fields into it, which would produce a
+snapshot whose fields come from two different instants. Expose the piggybacked reading as its
+own key (for example <code>"piggyback": {"&lt;dp_rank&gt;": {...}}</code>) or behind an
+<code>include=piggyback</code> section, so a router can see both and choose.</p></li>
+
+<li><p><strong>The DP controller.</strong> <code>DPBudget.update_budget</code> already skips a
+snapshot whose <code>timestamp</code> it has seen, and <code>LoadReport</code> carries the same
+five fields it reads. Feeding it piggybacked reports is therefore a matter of routing them from
+the tokenizer manager to the controller &mdash; which needs a channel that does not exist today,
+since the token stream does not pass through the controller. That is the one piece of this issue
+that piggybacking does not naturally solve, and it should be designed before it is built.</p></li>
+
+<li><p><strong>sgl-router.</strong> No Rust change is proposed. The router's existing load
+signals are <code>GET /v1/loads</code> and the <code>LoadStat</code> PUB socket; a piggybacked
+report reaches it only once step 2 exposes it over HTTP. Building the Rust side was explicitly
+out of scope &mdash; there is no Rust toolchain in the environment this branch was written in, so
+it could not even be compile-checked.</p></li>
+</ol>
+
+<h2 id="testing">8. Testing and verification</h2>
+
+<h3>What was run</h3>
+
+<pre><code>/workshop/tools/run-precommit.sh /workshop/work/11186 &lt;each changed file&gt;</code></pre>
+
+<p>All hooks passed, including <code>check python ast</code>, <code>isort</code>,
+<code>ruff</code>, <code>ruff format</code>, <code>codespell</code>,
+<code>validate registered test CI registries</code>,
+<code>reject new constructor bypasses (X.__new__) in tests</code>, and
+<code>reject importing a name through a module that only re-imports it</code>.</p>
+
+<pre><code>/usr/bin/python3.13 -m compileall -q &lt;each changed .py&gt;</code></pre>
+
+<p>Clean.</p>
+
+<h3>What was not run, and why</h3>
+
+<div class="caution">
+<p><strong>The test suite was not executed.</strong> The sandbox has no GPU, <code>sglang</code>
+is not installed and cannot be (2 CPUs, ~7 GB RAM), and <code>msgspec</code> is not importable by
+any interpreter present, so not even the pure-msgspec assertions could be exercised locally.
+Everything below was written against the code and msgspec's documented behaviour and has
+<strong>never been run</strong>.</p>
+</div>
+
+<p>A reviewer with a working environment should run:</p>
+
+<pre><code>python3 -m pytest test/registered/unit/managers/test_piggyback_load_report.py -v
+python3 -m pytest test/registered/unit/managers/test_multi_tokenizer_mixin.py -v
+python3 -m pytest test/registered/unit/managers/test_msgpack_ipc_roundtrip.py -v
+python3 -m pytest test/registered/unit/managers/test_load_snapshot_backends.py -v
+python3 -m pytest test/registered/unit/managers/test_loadstat_wire.py -v</code></pre>
+
+<p>and, for the end-to-end behaviour no unit test can reach:</p>
+
+<pre><code><span class="com"># Baseline: the field must be absent and /v1/loads unchanged.</span>
+python3 -m sglang.launch_server --model-path Qwen/Qwen3-8B --port 30000
+curl -s localhost:30000/v1/loads | jq .
+
+<span class="com"># Enabled: same /v1/loads output, and the scheduler attaches a report.</span>
+SGLANG_ENABLE_PIGGYBACK_LOAD_REPORT=1 \
+  python3 -m sglang.launch_server --model-path Qwen/Qwen3-8B --port 30000
+python3 -m sglang.bench_serving --backend sglang --port 30000 \
+  --dataset-name random --num-prompts 200
+curl -s localhost:30000/v1/loads | jq .
+
+<span class="com"># The case the unit tests cannot build: several DP ranks and several</span>
+<span class="com"># tokenizer workers, where the batch splitter has to copy the report.</span>
+SGLANG_ENABLE_PIGGYBACK_LOAD_REPORT=1 \
+  python3 -m sglang.launch_server --model-path Qwen/Qwen3-8B --port 30000 \
+  --dp-size 2 --enable-dp-attention --tokenizer-worker-num 2 \
+  --load-balance-method total_tokens</code></pre>
+
+<p><code>TODO: measure the per-step overhead with and without the flag on an H100 before
+claiming the cost is negligible.</code></p>
+
+<h3>What the added tests assert</h3>
+
+<p><code>test/registered/unit/managers/test_piggyback_load_report.py</code>:</p>
+
+<table>
+<tr><th>Test</th><th>Invariant</th></tr>
+<tr><td><code>test_the_field_is_last_on_both_output_structs</code></td><td><code>load</code> is the final positional field of both structs, so appending stays safe</td></tr>
+<tr><td><code>test_report_round_trips_on_the_scheduler_batch</code></td><td>a report survives <code>msgpack_encode</code>/<code>msgpack_decode</code> on <code>BatchTokenIDOutput</code></td></tr>
+<tr><td><code>test_report_round_trips_on_the_detokenized_batch</code></td><td>the same on <code>BatchStrOutput</code></td></tr>
+<tr><td><code>test_a_batch_encoded_without_the_field_decodes_to_none</code></td><td>a shorter array (older producer) decodes, <code>load is None</code>, other fields intact</td></tr>
+<tr><td><code>test_a_field_this_tree_does_not_know_is_ignored</code></td><td>a longer array (newer producer) decodes and the extra element is ignored</td></tr>
+<tr><td><code>test_a_report_missing_its_tail_fills_defaults</code></td><td>a short <code>LoadReport</code> array fills the documented defaults</td></tr>
+<tr><td><code>test_an_idle_batch_carries_the_report_and_no_rows</code></td><td>a row-less heartbeat batch still carries the report</td></tr>
+<tr><td><code>test_a_payload_carries_no_report_by_default</code></td><td><code>to_payload</code> without <code>load</code> produces <code>None</code></td></tr>
+<tr><td><code>test_to_report_projects_the_router_relevant_fields</code></td><td>the projection maps the snapshot's fields correctly</td></tr>
+<tr><td><code>test_to_report_does_not_touch_the_snapshot</code></td><td>the projection is pure</td></tr>
+<tr><td><code>test_the_watch_payload_is_unchanged</code></td><td>the snapshot round-trips as before and gained no field</td></tr>
+<tr><td><code>test_a_published_snapshot_is_ignored_by_default</code></td><td>flag off: no report is ever attached</td></tr>
+<tr><td><code>test_an_enabled_streamer_takes_the_published_snapshot</code></td><td>flag on: the published snapshot becomes the report</td></tr>
+<tr><td><code>test_a_throttled_publish_keeps_the_previous_report</code></td><td>the staleness bound: <code>None</code> keeps the previous value</td></tr>
+<tr><td><code>test_a_newer_snapshot_replaces_the_report</code></td><td>a later publish supersedes it</td></tr>
+</table>
+
+<p><code>test/registered/unit/managers/test_multi_tokenizer_mixin.py</code> gains
+<code>test_split_copies_the_piggybacked_load_to_every_group</code>: the per-worker batch split
+copies the report whole to every group, for both struct types, instead of slicing it per
+row.</p>
+
+<p>None of these constructs a <code>Scheduler</code>, launches a server, or uses
+<code>__new__</code>. The streamer tests build a real <code>SchedulerOutputStreamer</code> with
+inert collaborators.</p>
+
+<h2 id="risk">9. Risk, blast radius and rollback</h2>
+
+<p><strong>Hardware and backends.</strong> None. There is no device code here &mdash; the change
+is CPU-side IPC plumbing and is identical on NVIDIA, AMD, Intel and NPU targets.</p>
+
+<p><strong>Blast radius with the flag off (the default).</strong> Three structural changes are
+unconditional:</p>
+<ol>
+<li><code>BatchTokenIDOutput</code> and <code>BatchStrOutput</code> each gain one trailing
+<code>None</code> field, so every output message grows by one msgpack byte.</li>
+<li><code>publish_load_snapshot</code> makes one extra method call per publish, which returns on
+its first branch.</li>
+<li><code>SchedulerOutputStreamer</code> gains two instance attributes.</li>
+</ol>
+<p>The <code>multi_tokenizer_mixin</code> and <code>detokenizer_manager</code> edits are pure
+pass-through of a <code>None</code>.</p>
+
+<p><strong>Risks worth a reviewer's attention.</strong></p>
+<ul>
+<li><em>Positional wire evolution.</em> The design rests on msgspec ignoring trailing elements
+of an <code>array_like</code> struct and defaulting missing ones. This is msgspec's documented
+schema-evolution contract and the same property <code>LoadStat</code> already relies on, but it
+is <strong>asserted by tests that have not been run</strong>. If
+<code>test_a_field_this_tree_does_not_know_is_ignored</code> fails, the backward-compatibility
+claim is wrong and the field placement needs rethinking, not the test.</li>
+<li><em>Rolling upgrade.</em> Within one deployment this boundary is not actually cross-version:
+the scheduler, detokenizer and tokenizer manager are all started by one
+<code>launch_server</code> from one wheel, so they always agree. The genuinely cross-version
+boundary &mdash; the <code>LoadStat</code> PUB socket that sgl-router subscribes to &mdash; is
+untouched, which is why no coordinated router release is needed. Were the output socket ever to
+span versions, the append-only rule above is what makes it survive: an older reader ignores the
+element, a newer reader defaults it.</li>
+<li><em>A field inserted before <code>load</code>.</em> A future change that adds a field to the
+middle of either struct breaks positional decoding for anyone who had the earlier layout.
+<code>test_the_field_is_last_on_both_output_structs</code> is the guard.</li>
+<li><em>The report could be read as per-row.</em> It is a batch-level field on structs whose
+every other field is a per-row array. <code>_NOT_SPLIT_FIELDS</code> and the two explicit copies
+in <code>multi_tokenizer_mixin</code> are what keep the generic slicer away from it; a new generic
+field walker would have to do the same.</li>
+</ul>
+
+<p><strong>Rollback.</strong> Two levels:</p>
+<ol>
+<li>Operationally, unset <code>SGLANG_ENABLE_PIGGYBACK_LOAD_REPORT</code>. The field goes back to
+<code>None</code> on every message, with no restart coordination needed beyond the engine's
+own.</li>
+<li>In code, revert the branch. Nothing depends on <code>LoadReport</code>: no existing caller
+reads <code>load</code>, and <code>to_report</code> has one call site.</li>
+</ol>
+
+<h2 id="references">10. References</h2>
+
+<ul>
+<li>Upstream issue: <a href="https://github.com/sgl-project/sglang/issues/11186">sgl-project/sglang#11186</a></li>
+<li>Earlier merged attempt, since superseded:
+<a href="https://github.com/sgl-project/sglang/pull/11469">sgl-project/sglang#11469</a>
+("DP: support piggyback server load report", merged 2025-12-25) &mdash; it removed the watch
+thread, which #11186 asked to keep, and its <code>load</code> field is no longer in the tree.</li>
+<li>Referenced in the <code>LoadStat</code> docstring and <code>test_loadstat_wire.py</code>: the
+sgl-router engine load subscriber, #38108, and the wire prefix from #34608.</li>
+<li>Files changed:
+<ul>
+<li><code>python/sglang/srt/managers/io_struct.py</code></li>
+<li><code>python/sglang/srt/managers/load_snapshot.py</code></li>
+<li><code>python/sglang/srt/managers/scheduler.py</code></li>
+<li><code>python/sglang/srt/managers/scheduler_components/output_streamer.py</code></li>
+<li><code>python/sglang/srt/managers/detokenizer_manager.py</code></li>
+<li><code>python/sglang/srt/managers/multi_tokenizer_mixin.py</code></li>
+<li><code>python/sglang/srt/environ.py</code></li>
+<li><code>docs/docs/references/environment_variables.mdx</code></li>
+<li><code>test/registered/unit/managers/test_piggyback_load_report.py</code> (new)</li>
+<li><code>test/registered/unit/managers/test_multi_tokenizer_mixin.py</code></li>
+</ul>
+</li>
+<li>Files read but not changed:
+<ul>
+<li><code>python/sglang/srt/managers/scheduler_components/load_inquirer.py</code></li>
+<li><code>python/sglang/srt/managers/scheduler_components/load_publisher.py</code></li>
+<li><code>python/sglang/srt/managers/data_parallel_controller.py</code></li>
+<li><code>python/sglang/srt/managers/tokenizer_control_mixin.py</code></li>
+<li><code>python/sglang/srt/entrypoints/v1_loads.py</code></li>
+</ul>
+</li>
+<li>Repo skills used:
+<ul>
+<li><code>.agents/skills/large-class-style/SKILL.md</code> &mdash; the <code>Scheduler</code>
+change is a single delegate inside an existing method; no new <code>__init__</code> logic, and
+the new state lives on the <code>SchedulerOutputStreamer</code> collaborator.</li>
+<li><code>.agents/skills/env-var-conventions/SKILL.md</code> &mdash; <code>EnvBool(False)</code>
+descriptor in <code>Envs</code> under an existing section comment, <code>ENABLE_</code> verb,
+read through <code>.get()</code>, overridden in tests with <code>.override(...)</code>.</li>
+<li><code>.agents/skills/sglang-runtime-context/SKILL.md</code> &mdash; no new module-level
+runtime global; the flag is read once in <code>__post_init__</code> and cached on the
+instance.</li>
+<li><code>.agents/skills/write-sglang-test/SKILL.md</code> and
+<code>test/registered/unit/README.md</code> &mdash; <code>CustomTestCase</code>,
+<code>register_cpu_ci</code>, <code>maybe_stub_sgl_kernel()</code>, <code>__main__</code> block,
+mirrored under <code>test/registered/unit/managers/</code>.</li>
+</ul>
+</li>
+</ul>
+
+</body>
+</html>

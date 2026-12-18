@@ -28,6 +28,7 @@ from sglang.srt.managers.io_struct import (
     BatchTokenIDOutput,
     BeamSearchOutput,
     ConfigureLoggingReq,
+    LoadReport,
     RequestOutputStats,
 )
 from sglang.srt.managers.multi_tokenizer_mixin import (
@@ -334,6 +335,19 @@ class TestMultiTokenizerMixin(CustomTestCase):
                     grouped.output_ids_offsets,
                     [0, len(rows[1]), len(rows[1]) + len(rows[0])],
                 )
+
+    def test_split_copies_the_piggybacked_load_to_every_group(self):
+        """``load`` describes the scheduler, not a row, so it is copied whole.
+
+        The split otherwise treats every field as a per-request list and would
+        index into the report (see ``_NOT_SPLIT_FIELDS``).
+        """
+        report = LoadReport(dp_rank=1, timestamp=1700000000.5, num_running_reqs=5)
+        for output in (_make_batch_str_output(), _make_batch_token_id_output()):
+            with self.subTest(type=type(output).__name__):
+                output.load = report
+                self.assertEqual(_handle_output_by_index(output, 0).load, report)
+                self.assertEqual(_handle_output_by_indices(output, [1, 0]).load, report)
 
     def test_router_groups_by_target_and_preserves_owner_ipcs(self):
         output = _make_batch_str_output()

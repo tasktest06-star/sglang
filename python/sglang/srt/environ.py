@@ -786,6 +786,11 @@ class Envs:
     # Most per-request states the detokenizer keeps; past it, the oldest is
     # evicted. See https://github.com/sgl-project/sglang/issues/2812
     SGLANG_DETOKENIZER_MAX_STATES = EnvInt(1 << 16)
+    # Attach the scheduler's latest load snapshot to each generation output
+    # batch it streams (io_struct.LoadReport), so a consumer of the token
+    # stream sees load without polling for it. Additive: the shared-memory
+    # watch path stays the source for /v1/loads and DP dispatch either way.
+    SGLANG_ENABLE_PIGGYBACK_LOAD_REPORT = EnvBool(False)
 
     # ===================================================================
     # Beam search
