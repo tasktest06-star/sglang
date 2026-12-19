@@ -2733,6 +2733,59 @@ class TestBeamMoeRunnerDefaults(CustomTestCase):
         self.assertEqual(overrides["attention_backend"], "trtllm_mha")
 
 
+class TestFa3Fp8KvCacheBackendLadders(CustomTestCase):
+    """OLMo-2 and Exaone4 launched with an FP8 KV cache and no explicit
+    --attention-backend used to default to fa3 on Ampere and Ada, where the
+    first generation aborted the scheduler instead of resolving to a backend
+    that reads FP8 pages (sgl-project/sglang#59545)."""
+
+    @staticmethod
+    def _backend(architecture, *, device_sm, kv_cache_dtype):
+        from sglang.srt.arg_groups.model_overrides.exaone import _exaone_overrides
+        from sglang.srt.arg_groups.model_overrides.olmo2 import _olmo2_overrides
+
+        providers = {
+            "Olmo2ForCausalLM": _olmo2_overrides,
+            "Exaone4ForCausalLM": _exaone_overrides,
+        }
+        args = SimpleNamespace(attention_backend=None, kv_cache_dtype=kv_cache_dtype)
+        # Exaone4 resolves its backend only for a sliding-window checkpoint.
+        hf_config = SimpleNamespace(
+            architectures=[architecture], sliding_window_pattern=4
+        )
+        with override_platform(
+            is_cuda=True, device_sm=device_sm, is_sm100=device_sm == 100
+        ):
+            return providers[architecture](args, hf_config)["attention_backend"]
+
+    def test_fp8_kv_cache_keeps_fa3_from_sm90_up(self):
+        cases = (
+            # (device_sm, kv_cache_dtype, backend)
+            (80, "auto", "fa3"),
+            (86, "bfloat16", "fa3"),
+            (89, "fp8_e4m3", "triton"),
+            (86, "fp8_e5m2", "triton"),
+            (90, "fp8_e4m3", "fa3"),
+            # The Blackwell arm is picked before the KV dtype is consulted.
+            (100, "fp8_e4m3", "trtllm_mha"),
+        )
+        for architecture in ("Olmo2ForCausalLM", "Exaone4ForCausalLM"):
+            for device_sm, kv_cache_dtype, backend in cases:
+                with self.subTest(
+                    architecture=architecture,
+                    device_sm=device_sm,
+                    kv_cache_dtype=kv_cache_dtype,
+                ):
+                    self.assertEqual(
+                        self._backend(
+                            architecture,
+                            device_sm=device_sm,
+                            kv_cache_dtype=kv_cache_dtype,
+                        ),
+                        backend,
+                    )
+
+
 class TestErgoServingBundle(CustomTestCase):
     def test_defaults_and_explicit_overrides(self):
         from sglang.srt.server_args import ServerArgs

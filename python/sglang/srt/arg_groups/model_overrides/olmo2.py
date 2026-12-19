@@ -5,6 +5,7 @@ from typing import Any, Dict
 
 from sglang.srt.arg_groups.model_override_base import (
     _register_for,
+    fa3_serves_kv_cache_dtype,
     resolving_view,
 )
 from sglang.srt.runtime_context import get_platform
@@ -19,7 +20,11 @@ def _olmo2_overrides(server_args: Any, hf_config: Any) -> dict:
     if cfg.attention_backend is None:
         if get_platform().is_cuda and get_platform().is_sm100:
             overrides["attention_backend"] = "trtllm_mha"
-        elif get_platform().is_cuda and 80 <= get_platform().device_sm < 100:
+        elif (
+            get_platform().is_cuda
+            and 80 <= get_platform().device_sm < 100
+            and fa3_serves_kv_cache_dtype(cfg.kv_cache_dtype)
+        ):
             overrides["attention_backend"] = "fa3"
         else:
             overrides["attention_backend"] = "triton"
