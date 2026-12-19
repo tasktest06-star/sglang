@@ -589,6 +589,9 @@ class TransformersBase(nn.Module):
         self.skip_substrs.extend(
             [".attn.bias", ".attn.masked_bias", ".attention.bias", ".masked_bias"]
         )
+        # Drops a trained classification head rather than loading it: the mapper
+        # above funnels every score./classifier. spelling into "classifier.",
+        # which no class here owns as a module.
         self.ignore_unexpected_prefixes.extend(["classifier.", "score."])
 
         if self.quant_config is not None:
@@ -1653,24 +1656,51 @@ class TransformersMultiModalMoEEmbeddingModel(
     pass
 
 
+def _sequence_classification_unsupported_message(config: PretrainedConfig) -> str:
+    """Why a classification checkpoint cannot be served by the Transformers backend."""
+    architecture = (config.architectures or ["This architecture"])[0]
+    return (
+        f"{architecture} resolves to the Transformers backend, which has no "
+        "sequence-classification head: the checkpoint's score./classifier. weights "
+        "are dropped at load time, so every request would return a pooled "
+        "hidden-state embedding instead of num_labels classification logits. "
+        "Serve it with an SGLang-native implementation of this architecture if one "
+        "exists (--model-impl sglang), or, to ask for the pooled backbone embedding "
+        "instead of classification scores, override the architecture with "
+        '--json-model-override-args \'{"architectures": ["<BackboneModel>"]}\'. '
+        "Head support is tracked in "
+        "https://github.com/sgl-project/sglang/issues/59464"
+    )
+
+
 class TransformersForSequenceClassification(EmbeddingMixin, TransformersBase):
-    pass
+    """Refuses to load. Registered so the architecture still resolves to a class
+    whose error names the gap, instead of to the pooled-embedding path whose
+    output silently looks like a score."""
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
+    ) -> None:
+        raise ValueError(_sequence_classification_unsupported_message(config))
 
 
 class TransformersMoEForSequenceClassification(
-    MoEMixin, EmbeddingMixin, TransformersBase
+    MoEMixin, TransformersForSequenceClassification
 ):
     pass
 
 
 class TransformersMultiModalForSequenceClassification(
-    MultiModalMixin, EmbeddingMixin, TransformersBase
+    MultiModalMixin, TransformersForSequenceClassification
 ):
     pass
 
 
 class TransformersMultiModalMoEForSequenceClassification(
-    MultiModalMixin, MoEMixin, EmbeddingMixin, TransformersBase
+    MultiModalMixin, MoEMixin, TransformersForSequenceClassification
 ):
     pass
 

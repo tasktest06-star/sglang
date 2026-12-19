@@ -1,0 +1,545 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Transformers backend: reject sequence-classification checkpoints (issue 59464)</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #ffffff;
+    --fg: #1b1f23;
+    --muted: #57606a;
+    --border: #d0d7de;
+    --code-bg: #f6f8fa;
+    --accent: #0969da;
+    --ok-bg: #dff0d8;
+    --ok-line: #3c763d;
+    --warn-bg: #fcf8e3;
+    --warn-line: #8a6d3b;
+    --bad-bg: #f2dede;
+    --bad-line: #a94442;
+    --box-bg: #eef2f6;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117;
+      --fg: #e6edf3;
+      --muted: #9198a1;
+      --border: #30363d;
+      --code-bg: #161b22;
+      --accent: #4493f8;
+      --ok-bg: #1b3326;
+      --ok-line: #57ab5a;
+      --warn-bg: #3a2f14;
+      --warn-line: #d4a72c;
+      --bad-bg: #3c1618;
+      --bad-line: #e5534b;
+      --box-bg: #1c2128;
+    }
+  }
+  body {
+    background: var(--bg);
+    color: var(--fg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    line-height: 1.6;
+    margin: 0 auto;
+    max-width: 62rem;
+    padding: 2rem 1.25rem 5rem;
+  }
+  h1 { font-size: 1.9rem; line-height: 1.25; border-bottom: 1px solid var(--border); padding-bottom: .4rem; }
+  h2 { font-size: 1.4rem; margin-top: 2.5rem; border-bottom: 1px solid var(--border); padding-bottom: .3rem; }
+  h3 { font-size: 1.12rem; margin-top: 1.8rem; }
+  h4 { font-size: 1rem; margin-top: 1.4rem; color: var(--muted); }
+  a { color: var(--accent); }
+  code { background: var(--code-bg); border-radius: 4px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .88em; padding: .12em .32em; }
+  pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; overflow-x: auto; padding: .85rem 1rem; }
+  pre code { background: none; font-size: .84rem; padding: 0; }
+  table { border-collapse: collapse; margin: 1rem 0; width: 100%; }
+  th, td { border: 1px solid var(--border); padding: .45rem .6rem; text-align: left; vertical-align: top; font-size: .92rem; }
+  th { background: var(--code-bg); }
+  figure { margin: 1.5rem 0; }
+  figcaption { color: var(--muted); font-size: .9rem; font-style: italic; margin-top: .5rem; }
+  svg { height: auto; max-width: 100%; }
+  nav.toc { background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; padding: .6rem 1.2rem; }
+  nav.toc ol { margin: .4rem 0; padding-left: 1.3rem; }
+  .note { border-left: 4px solid var(--accent); background: var(--code-bg); padding: .6rem .9rem; margin: 1rem 0; }
+  .svg-label { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; fill: var(--fg); }
+  .svg-title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 13px; font-weight: 600; fill: var(--fg); }
+  .svg-edge { stroke: var(--muted); stroke-width: 1.4; fill: none; }
+  .svg-box { fill: var(--box-bg); stroke: var(--border); stroke-width: 1.2; }
+  .svg-ok { fill: var(--ok-bg); stroke: var(--ok-line); stroke-width: 1.4; }
+  .svg-warn { fill: var(--warn-bg); stroke: var(--warn-line); stroke-width: 1.4; }
+  .svg-bad { fill: var(--bad-bg); stroke: var(--bad-line); stroke-width: 1.4; }
+</style>
+</head>
+<body>
+
+<h1>Transformers backend: reject sequence-classification checkpoints</h1>
+<p class="note">Upstream issue <a href="https://github.com/sgl-project/sglang/issues/59464">sgl-project/sglang#59464</a>. This branch <b>diagnoses</b> the bug; it does not add the missing classification head.</p>
+
+<nav class="toc" aria-label="Table of contents">
+<b>Contents</b>
+<ol>
+  <li><a href="#summary">Summary</a></li>
+  <li><a href="#background">Background</a></li>
+  <li><a href="#root-cause">Root cause / motivation</a></li>
+  <li><a href="#before">Code walkthrough &mdash; before</a></li>
+  <li><a href="#after">Code walkthrough &mdash; after</a></li>
+  <li><a href="#flowcharts">Flowcharts</a></li>
+  <li><a href="#contract">Behavioural contract</a></li>
+  <li><a href="#testing">Testing and verification</a></li>
+  <li><a href="#risk">Risk, blast radius and rollback</a></li>
+  <li><a href="#references">References</a></li>
+</ol>
+</nav>
+
+<h2 id="summary">1. Summary</h2>
+<p>A <code>*ForSequenceClassification</code> or <code>*ForRewardModel</code> checkpoint served through SGLang's Transformers backend loaded without an error or a warning, dropped the trained <code>score.*</code> / <code>classifier.*</code> head weights, and answered every request with a <code>hidden_size</code>-dimensional L2-normalized pooled embedding instead of <code>num_labels</code> classification logits. This branch makes that configuration fail at model construction with an error that names the checkpoint architecture and tells you what to run instead. It does not add the missing head: the branch converts a silent wrong answer into a diagnosable startup failure, and the head itself remains open work.</p>
+
+<table>
+<tr><th>Field</th><th>Value</th></tr>
+<tr><td>Issue</td><td>sgl-project/sglang#59464</td></tr>
+<tr><td>Upstream link</td><td><a href="https://github.com/sgl-project/sglang/issues/59464">https://github.com/sgl-project/sglang/issues/59464</a></td></tr>
+<tr><td>Branch</td><td><code>issue-59464-seqcls-head</code></td></tr>
+<tr><td>Type</td><td>Fix</td></tr>
+<tr><td>Affected modules</td><td><code>python/sglang/srt/models/transformers.py</code>, <code>docs/docs/supported-models/transformers_fallback.mdx</code>, <code>test/registered/unit/models/test_transformers.py</code></td></tr>
+</table>
+
+<h2 id="background">2. Background</h2>
+<p>SGLang implements most popular architectures natively under <code>python/sglang/srt/models/</code>. For everything else it has a <b>Transformers backend</b> (<code>python/sglang/srt/models/transformers.py</code>): it builds the Hugging Face backbone with <code>AutoModel.from_config</code>, swaps the linear layers for SGLang's tensor-parallel ones, swaps attention for a <code>RadixAttention</code> instance, and wraps the result in one of twelve entry classes. <code>--model-impl auto</code> (the default) picks the native implementation when one exists and this backend otherwise; <code>--model-impl transformers</code> forces this backend even when a native implementation exists.</p>
+
+<p>Which entry class you get is decided in <code>python/sglang/srt/model_loader/utils.py</code> by <code>_get_transformers_backend_arch</code>. It composes a class name from three independent bits:</p>
+<ul>
+  <li><code>MultiModal</code> when the config has a vision or audio sub-config,</li>
+  <li><code>MoE</code> when the config advertises experts,</li>
+  <li>a task suffix: <code>ForCausalLM</code> for generation, and for pooling models either <code>ForSequenceClassification</code> (when the architecture name contains <code>sequenceclassification</code> or <code>rewardmodel</code>) or <code>EmbeddingModel</code>.</li>
+</ul>
+
+<p>Two concepts matter for the rest of this document.</p>
+
+<p><b>A pooler</b> turns the per-token hidden states of a prefill into one vector per request. <code>sglang/srt/layers/pooler.py</code> implements <code>LAST</code>, <code>CLS</code> and <code>MEAN</code> pooling and an optional L2 normalization. An embedding model stops there and returns that vector.</p>
+
+<p><b>A classification head</b> (HF calls it <code>score</code> on decoder models and <code>classifier</code> on encoder models) is a trained <code>nn.Linear(hidden_size, num_labels)</code> applied <i>after</i> pooling. Its output is the model's actual product: a class logit vector, or for a reward model with <code>num_labels=1</code> a single scalar reward. SGLang's native classification models call <code>sglang.srt.layers.pooler.score_and_pool</code>, which pools and then applies that head.</p>
+
+<p><b>Weight loading</b> goes through <code>AutoWeightsLoader</code> (<code>python/sglang/srt/model_loader/auto_loader.py</code>). It first rewrites every checkpoint weight name with a <code>WeightsMapper</code>, then walks the live module tree and routes each name to the matching submodule or parameter. A name with no destination raises <code>ValueError: No module or parameter named ...</code> <b>unless</b> its prefix is listed in <code>ignore_unexpected_prefixes</code>, in which case it is dropped with no log line at all.</p>
+
+<h2 id="root-cause">3. Root cause / motivation</h2>
+<p>The four <code>Transformers*ForSequenceClassification</code> entry classes were declared as subclasses of <code>EmbeddingMixin</code>, which builds a <code>Pooler</code> and nothing else. There is no <code>score</code> or <code>classifier</code> module anywhere in <code>python/sglang/srt/models/transformers.py</code>, so there is nothing for the checkpoint's head weights to load into &mdash; and <code>ignore_unexpected_prefixes</code> listed exactly those prefixes, so the loader discarded them without a word.</p>
+
+<p>The issue states the consequence plainly: a reward model such as <code>Skywork/Skywork-Reward-V2-Qwen3-0.6B</code> (<code>num_labels=1</code>) &ldquo;returns a 1024-d normalized vector instead of a scalar reward&rdquo;.</p>
+
+<h3>3.1 What the <code>score.</code> &rarr; <code>classifier.</code> mapping is actually for</h3>
+<p><code>TransformersBase.hf_to_sglang_mapper</code> contains four entries that look like the beginnings of a head implementation:</p>
+<pre><code>"model.score.":      "classifier.",
+"model.classifier.": "classifier.",
+"score.":            "classifier.",
+"classifier.":       "classifier.",</code></pre>
+
+<p>They are not. Mapping a prefix to itself (<code>"classifier." -&gt; "classifier."</code>) does nothing on its own, and no module named <code>classifier</code> exists. Their only effect is to stop the catch-all entries (<code>"model." -&gt; "model."</code> and <code>"" -&gt; "model."</code>) from rewriting head names into the backbone namespace. Replaying <code>WeightsMapper._map_name</code> with and without these four entries makes the purpose exact:</p>
+<pre><code>with the four entries:        without them:
+  score.weight            -&gt;    score.weight
+    -&gt; classifier.weight          -&gt; model.score.weight
+  model.score.weight      -&gt;    model.score.weight
+    -&gt; classifier.weight          -&gt; model.score.weight
+  classifier.weight       -&gt;    classifier.weight
+    -&gt; classifier.weight          -&gt; model.classifier.weight</code></pre>
+
+<p><code>ignore_unexpected_prefixes</code> lists <code>"classifier."</code> and <code>"score."</code>. A name that arrives as <code>model.score.weight</code> matches neither, so the loader would raise <code>No module or parameter named 'model.score'</code>. The mapping exists to funnel every spelling of the head into the one prefix the ignore list covers &mdash; it is the <i>silencer</i>, not a half-finished loader. <b>No part of a head path exists in this backend.</b> That finding is why this branch diagnoses rather than implements.</p>
+
+<h3>3.2 Why option (B), diagnose, and not option (A), implement the head</h3>
+<p>Writing the head is not a matter of adding one <code>nn.Linear</code>. The entry class is chosen from the architecture <i>name</i>, so a single generic head has to be correct for every HF family whose name ends in <code>ForSequenceClassification</code>, and those families do not share a head shape:</p>
+<ul>
+  <li>Decoder families (<code>MistralForSequenceClassification</code>, <code>Gemma3TextForSequenceClassification</code>, <code>Qwen3ForSequenceClassification</code>) use HF's generic head: pool the last non-pad token, then one bias-free <code>nn.Linear(hidden_size, num_labels)</code> named <code>score</code>. SGLang's native <code>Qwen3ForSequenceClassification</code> reproduces exactly this.</li>
+  <li>Encoder families (<code>BertForSequenceClassification</code>, <code>DebertaV2ForSequenceClassification</code>, <code>ModernBertForSequenceClassification</code>) put trained layers <i>between</i> pooling and the head: a <code>pooler.dense</code> + <code>tanh</code> for BERT and DeBERTa, a <code>head.dense</code> + activation + <code>head.norm</code> for ModernBERT. A bare linear on the pooled CLS state silently drops those layers.</li>
+</ul>
+<p>A generic single-linear head would therefore replace one silent wrong answer with another for a whole family of checkpoints, and none of it is testable in this sandbox: there is no GPU, no checkpoint, and <code>sglang</code> is not installable, so no claim about numerical output could be verified. A refusal is correct for every family, is verifiable by reading, and leaves the per-family head work to a change that can be measured.</p>
+
+<h3>3.3 Is <code>normalize</code> defaulting to <code>True</code> also wrong?</h3>
+<p>Yes, independently of the head &mdash; <code>python/sglang/srt/models/transformers.py:1143</code> reads:</p>
+<pre><code>normalize = bool(getattr(self.config, "normalize", True))</code></pre>
+<p><code>normalize=True</code> is a defensible default for an <i>embedding</i> model. For a classification head it destroys the output: L2-normalizing a <code>num_labels</code>-vector discards its magnitude, and at <code>num_labels=1</code> it maps every score to exactly <code>+1</code> or <code>-1</code>. Both of SGLang's other answers on this agree: native <code>Qwen3ForSequenceClassification</code> (<code>python/sglang/srt/models/qwen3_classification.py:145-151</code>) sets <code>normalize = False</code> as soon as the config carries <code>id2label</code> or <code>label2id</code>, and <code>_classification_spec</code> in <code>python/sglang/srt/configs/embedding_model_spec.py:267-286</code> declares <code>normalize=False</code> for the whole classification family. Whoever implements the head must set <code>normalize=False</code>.</p>
+<p>That line is also a defensive <code>getattr</code> of the kind <code>.claude/rules/no-getattr-defensive.md</code> discourages (<code>normalize</code> is not a <code>PretrainedConfig</code> field, so the default is load-bearing rather than defensive, but the pattern hides which configs actually carry the key). This branch does not touch it: with no head in the backend there is nothing for a different default to correct, and changing the embedding default is a separate behavioural decision.</p>
+
+<h3>3.4 Which architectures reach this path</h3>
+<p>The entry class is reached when <b>all three</b> hold:</p>
+<ol>
+  <li><code>model_config.is_generation</code> is <code>False</code>. For architectures listed in <code>is_generation_model</code> (<code>python/sglang/srt/configs/model_config.py:2977-3009</code> &mdash; <code>Qwen2ForSequenceClassification</code>, <code>Qwen3ForSequenceClassification</code>, <code>LlamaForSequenceClassification</code>, <code>Qwen2ForRewardModel</code>, <code>Qwen3ForRewardModel</code>, <code>InternLM2ForRewardModel</code>, <code>BertForSequenceClassification</code>, <code>XLMRobertaForSequenceClassification</code>, <code>Gemma2ForSequenceClassification</code>, <code>Mistral3ForSequenceClassification</code>, ...) this holds unconditionally; for any other architecture it requires <code>--is-embedding</code>.</li>
+  <li>The architecture name contains <code>sequenceclassification</code> or <code>rewardmodel</code> (<code>_is_sequence_classification_model</code>).</li>
+  <li>The architecture has no native SGLang implementation, <b>or</b> <code>--model-impl transformers</code> was passed.</li>
+</ol>
+
+<table>
+<tr><th>Example architecture</th><th><code>--model-impl auto</code></th><th><code>--model-impl transformers</code></th></tr>
+<tr><td><code>Qwen3ForSequenceClassification</code>, <code>Qwen2ForRewardModel</code>, <code>LlamaForSequenceClassification</code>, <code>Gemma2ForSequenceClassification</code>, <code>BertForSequenceClassification</code>, <code>XLMRobertaForSequenceClassification</code>, <code>Mistral3ForSequenceClassification</code>, <code>Qwen3ForRewardModel</code>, <code>InternLM2ForRewardModel</code>, <code>NanbeigeForSequenceClassification</code></td><td>native, correct</td><td><b>hits the bug</b></td></tr>
+<tr><td><code>MistralForSequenceClassification</code>, <code>Gemma3TextForSequenceClassification</code>, <code>Phi3ForSequenceClassification</code>, <code>MixtralForSequenceClassification</code>, any other HF <code>*ForSequenceClassification</code> with no native implementation</td><td><b>hits the bug</b> (with <code>--is-embedding</code>)</td><td><b>hits the bug</b></td></tr>
+</table>
+
+<h3>3.5 The reference for &ldquo;correct&rdquo;</h3>
+<p><code>python/sglang/srt/models/qwen3_classification.py:132-151</code> is what this backend should eventually look like. <code>Qwen3ForSequenceClassification</code> builds <code>self.score = nn.Linear(config.hidden_size, config.num_labels, bias=False)</code>, sets <code>normalize=False</code> when the config declares labels, and forwards through <code>score_and_pool(self.score, self.pooler, hidden_states, forward_batch, input_ids)</code> &mdash; a shared helper (<code>python/sglang/srt/layers/pooler.py:163-238</code>) that also covers multi-item scoring and the <code>return_pooled_hidden_states</code> path. Its <code>load_weights</code> even rejects a <code>score.bias</code> the bias-free head cannot hold (<code>python/sglang/srt/models/qwen3_classification.py:88-92</code>). Serving <code>Skywork/Skywork-Reward-V2-Qwen3-0.6B</code> on the default <code>--model-impl auto</code> takes that path and is correct today; only <code>--model-impl transformers</code> breaks it.</p>
+
+<h2 id="before">4. Code walkthrough &mdash; before</h2>
+<p><code>python/sglang/srt/models/transformers.py:592</code> (on <code>main</code>) &mdash; the silencer, with no accompanying head:</p>
+<pre><code>        self.ignore_unexpected_prefixes.extend(["classifier.", "score."])</code></pre>
+<p>Every <code>score.*</code> and <code>classifier.*</code> weight that survives the mapper lands here and is dropped. <code>AutoWeightsLoader</code> logs nothing on this branch &mdash; see <code>_can_ignore_unexpected</code> and its two call sites, <code>python/sglang/srt/model_loader/auto_loader.py:195-198</code> and <code>:275-278</code>, which <code>continue</code> without a log line.</p>
+
+<p><code>python/sglang/srt/models/transformers.py:1656-1675</code> (on <code>main</code>) &mdash; four entry classes, each an embedding model:</p>
+<pre><code>class TransformersForSequenceClassification(EmbeddingMixin, TransformersBase):
+    pass
+
+
+class TransformersMoEForSequenceClassification(
+    MoEMixin, EmbeddingMixin, TransformersBase
+):
+    pass
+
+
+class TransformersMultiModalForSequenceClassification(
+    MultiModalMixin, EmbeddingMixin, TransformersBase
+):
+    pass
+
+
+class TransformersMultiModalMoEForSequenceClassification(
+    MultiModalMixin, MoEMixin, EmbeddingMixin, TransformersBase
+):
+    pass</code></pre>
+
+<p><code>EmbeddingMixin</code> is the whole of their behaviour (<code>python/sglang/srt/models/transformers.py:1132-1141</code> on <code>main</code>):</p>
+<pre><code>class EmbeddingMixin:
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.ignore_unexpected_prefixes.append("lm_head.")
+        if not self.pp_group.is_last_rank:
+            return
+        pooling_name = str(getattr(self.config, "pooling_type", "LAST")).upper()
+        pooling_type = PoolingType.CLS if pooling_name == "CLS" else PoolingType.LAST
+        normalize = bool(getattr(self.config, "normalize", True))
+        self.pooler = Pooler(pooling_type=pooling_type, normalize=normalize)</code></pre>
+<p><code>TransformersBase.forward</code> then returns <code>self.pooler(hidden_states, forward_batch)</code> whenever <code>get_embedding</code> is set, and a <code>Pooler</code> returns a pooled, normalized <code>hidden_size</code>-vector. There is no point at which <code>num_labels</code> is read.</p>
+
+<h2 id="after">5. Code walkthrough &mdash; after</h2>
+<p><code>python/sglang/srt/models/transformers.py:592-595</code> &mdash; the ignore list is unchanged, because dropping the head is correct for the causal and embedding entry classes (serving a reward checkpoint as a plain embedding model is a real request). What it gains is a statement of what it does and why the mapper 45 lines above is part of it:</p>
+<pre><code>        # Drops a trained classification head rather than loading it: the mapper
+        # above funnels every score./classifier. spelling into "classifier.",
+        # which no class here owns as a module.
+        self.ignore_unexpected_prefixes.extend(["classifier.", "score."])</code></pre>
+
+<p><code>python/sglang/srt/models/transformers.py:1659-1673</code> &mdash; the message, as a pure function of the config so a CPU unit test can assert on it without constructing a model:</p>
+<pre><code>def _sequence_classification_unsupported_message(config: PretrainedConfig) -&gt; str:
+    """Why a classification checkpoint cannot be served by the Transformers backend."""
+    architecture = (config.architectures or ["This architecture"])[0]
+    return (
+        f"{architecture} resolves to the Transformers backend, which has no "
+        "sequence-classification head: the checkpoint's score./classifier. weights "
+        "are dropped at load time, so every request would return a pooled "
+        "hidden-state embedding instead of num_labels classification logits. "
+        "Serve it with an SGLang-native implementation of this architecture if one "
+        "exists (--model-impl sglang), or, to ask for the pooled backbone embedding "
+        "instead of classification scores, override the architecture with "
+        '--json-model-override-args \'{"architectures": ["&lt;BackboneModel&gt;"]}\'. '
+        "Head support is tracked in "
+        "https://github.com/sgl-project/sglang/issues/59464"
+    )</code></pre>
+
+<p>Three decisions are worth stating. The message names the <b>checkpoint's own</b> architecture (<code>config.architectures[0]</code>, for example <code>MistralForSequenceClassification</code>) rather than the resolved backend class name, because that is the string the user typed into a config and can search for. <code>config.architectures</code> is read directly, not through <code>getattr</code> with a default: <code>PretrainedConfig.__init__</code> always sets the attribute, so a <code>getattr</code> would only hide a rename &mdash; the <code>or [...]</code> guards the documented <code>None</code>, which is a value, not a missing field. And it offers two concrete escapes rather than only naming the problem: <code>--model-impl sglang</code> for an architecture that has a native implementation, and a <code>--json-model-override-args</code> architecture override for someone who genuinely wants the pooled backbone embedding and not a score.</p>
+
+<p><code>python/sglang/srt/models/transformers.py:1676-1687</code> &mdash; the refusal:</p>
+<pre><code>class TransformersForSequenceClassification(EmbeddingMixin, TransformersBase):
+    """Refuses to load. Registered so the architecture still resolves to a class
+    whose error names the gap, instead of to the pooled-embedding path whose
+    output silently looks like a score."""
+
+    def __init__(
+        self,
+        config: PretrainedConfig,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
+    ) -&gt; None:
+        raise ValueError(_sequence_classification_unsupported_message(config))</code></pre>
+
+<p>The raise happens <b>before</b> <code>super().__init__()</code>, so nothing is built: no meta-device <code>AutoModel</code>, no tensor-parallel linear allocation, no attention instances, no weight download. The class stays in <code>EntryClass</code> on purpose. The alternative &mdash; raising in <code>resolve_transformers_arch</code> in <code>python/sglang/srt/model_loader/utils.py</code> &mdash; would fail marginally earlier but leave these four classes unreachable dead code, and would move the error away from the thing that is actually missing. Keeping the error here also means a future head implementation deletes this <code>__init__</code> and fills the same class.</p>
+
+<p><code>python/sglang/srt/models/transformers.py:1690-1705</code> &mdash; the other three variants now inherit the guard instead of re-listing <code>EmbeddingMixin</code>:</p>
+<pre><code>class TransformersMoEForSequenceClassification(
+    MoEMixin, TransformersForSequenceClassification
+):
+    pass
+
+
+class TransformersMultiModalForSequenceClassification(
+    MultiModalMixin, TransformersForSequenceClassification
+):
+    pass
+
+
+class TransformersMultiModalMoEForSequenceClassification(
+    MultiModalMixin, MoEMixin, TransformersForSequenceClassification
+):
+    pass</code></pre>
+
+<p>This avoids repeating the <code>__init__</code> four times and gives a future head a single home. It preserves the method resolution order exactly &mdash; <code>MultiModalMixin</code> still precedes <code>MoEMixin</code>, which still precedes <code>EmbeddingMixin</code>, which still precedes <code>TransformersBase</code>:</p>
+<pre><code>before: [MultiModalMixin, MoEMixin, EmbeddingMixin, TransformersBase]
+after:  [MultiModalMixin, MoEMixin, TransformersForSequenceClassification,
+         EmbeddingMixin, TransformersBase]</code></pre>
+<p><code>TransformersBase.__init_subclass__</code> merges <code>hf_to_sglang_mapper</code> across the whole MRO, so re-parenting could in principle change the merged mapping. Replayed offline for all four classes, the merged dictionaries are byte-identical before and after (the inserted class contributes only the base mapper it already inherited, and the one colliding key, <code>"language_model.model." -&gt; "model.language_model."</code>, has the same value in both contributors).</p>
+
+<p><code>docs/docs/supported-models/transformers_fallback.mdx:4</code> claimed the fallback &ldquo;works for ... embedding, and sequence-classification models&rdquo;. The claim was false, so the sentence now stops at embedding models and a following paragraph states the limitation, the startup failure, the tracking issue, and the list of natively supported classification architectures.</p>
+
+<h2 id="flowcharts">6. Flowcharts</h2>
+
+<figure>
+<svg viewBox="0 0 940 620" role="img" aria-labelledby="fig1-title fig1-desc" xmlns="http://www.w3.org/2000/svg">
+  <title id="fig1-title">Architecture resolution for a classification checkpoint</title>
+  <desc id="fig1-desc">A flowchart. The checkpoint architecture name is tested for a native SGLang implementation. With one, and with model-impl auto, it goes to the native classification class and is correct. Otherwise it enters resolve_transformers_arch, which asks whether the model is a generation model, then whether the architecture name mentions sequence classification or reward model. Only the pooling plus classification-name combination reaches TransformersForSequenceClassification, whose constructor now raises a ValueError.</desc>
+  <defs>
+    <marker id="arrow1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"/>
+    </marker>
+  </defs>
+  <g color="#8b949e">
+
+  <rect class="svg-box" x="300" y="12" width="340" height="44" rx="6"/>
+  <text class="svg-label" x="320" y="32">Checkpoint config.architectures, e.g.</text>
+  <text class="svg-label" x="320" y="47">MistralForSequenceClassification</text>
+
+  <line class="svg-edge" x1="470" y1="56" x2="470" y2="84" marker-end="url(#arrow1)"/>
+
+  <rect class="svg-box" x="300" y="84" width="340" height="44" rx="6"/>
+  <text class="svg-label" x="320" y="104">Native SGLang impl?</text>
+  <text class="svg-label" x="320" y="119">ModelRegistry.is_arch_supported</text>
+
+  <path class="svg-edge" d="M 300 106 L 190 106 L 190 160" marker-end="url(#arrow1)"/>
+  <text class="svg-label" x="196" y="100">yes, and --model-impl auto</text>
+
+  <rect class="svg-ok" x="40" y="160" width="300" height="62" rx="6"/>
+  <text class="svg-label" x="56" y="181">Native class, e.g.</text>
+  <text class="svg-label" x="56" y="196">Qwen3ForSequenceClassification</text>
+  <text class="svg-label" x="56" y="211">score head + score_and_pool</text>
+
+  <line class="svg-edge" x1="470" y1="128" x2="470" y2="160" marker-end="url(#arrow1)"/>
+  <text class="svg-label" x="478" y="148">no, or --model-impl transformers</text>
+
+  <rect class="svg-box" x="380" y="160" width="330" height="44" rx="6"/>
+  <text class="svg-label" x="396" y="180">resolve_transformers_arch</text>
+  <text class="svg-label" x="396" y="195">model_loader/utils.py:111</text>
+
+  <line class="svg-edge" x1="545" y1="204" x2="545" y2="236" marker-end="url(#arrow1)"/>
+
+  <rect class="svg-box" x="380" y="236" width="330" height="44" rx="6"/>
+  <text class="svg-label" x="396" y="256">_get_transformers_backend_arch</text>
+  <text class="svg-label" x="396" y="271">model_loader/utils.py:79</text>
+
+  <line class="svg-edge" x1="545" y1="280" x2="545" y2="312" marker-end="url(#arrow1)"/>
+
+  <rect class="svg-box" x="400" y="312" width="290" height="36" rx="6"/>
+  <text class="svg-label" x="416" y="335">model_config.is_generation?</text>
+
+  <path class="svg-edge" d="M 400 330 L 230 330 L 230 384" marker-end="url(#arrow1)"/>
+  <text class="svg-label" x="238" y="324">True</text>
+
+  <rect class="svg-box" x="70" y="384" width="290" height="36" rx="6"/>
+  <text class="svg-label" x="86" y="407">Transformers*ForCausalLM</text>
+
+  <line class="svg-edge" x1="545" y1="348" x2="545" y2="384" marker-end="url(#arrow1)"/>
+  <text class="svg-label" x="553" y="370">False</text>
+
+  <rect class="svg-box" x="400" y="384" width="290" height="58" rx="6"/>
+  <text class="svg-label" x="416" y="404">arch name has sequenceclassification</text>
+  <text class="svg-label" x="416" y="419">or rewardmodel?</text>
+  <text class="svg-label" x="416" y="434">(_is_sequence_classification_model)</text>
+
+  <path class="svg-edge" d="M 690 413 L 790 413 L 790 468" marker-end="url(#arrow1)"/>
+  <text class="svg-label" x="698" y="407">no</text>
+
+  <rect class="svg-box" x="650" y="468" width="280" height="36" rx="6"/>
+  <text class="svg-label" x="664" y="491">Transformers*EmbeddingModel</text>
+
+  <line class="svg-edge" x1="545" y1="442" x2="545" y2="468" marker-end="url(#arrow1)"/>
+  <text class="svg-label" x="553" y="460">yes</text>
+
+  <rect class="svg-warn" x="330" y="468" width="300" height="36" rx="6"/>
+  <text class="svg-label" x="344" y="491">Transformers*ForSequenceClassification</text>
+
+  <line class="svg-edge" x1="480" y1="504" x2="480" y2="532" marker-end="url(#arrow1)"/>
+
+  <rect class="svg-box" x="330" y="532" width="300" height="38" rx="6"/>
+  <text class="svg-label" x="344" y="556">_initialize_model, loader.py:373</text>
+
+  <line class="svg-edge" x1="480" y1="570" x2="480" y2="590" marker-end="url(#arrow1)"/>
+
+  <rect class="svg-bad" x="330" y="590" width="300" height="24" rx="6"/>
+  <text class="svg-label" x="344" y="606">ValueError: no sequence-classification head</text>
+  </g>
+</svg>
+<figcaption>Figure 1. Architecture resolution for a classification checkpoint, ending in the new refusal.</figcaption>
+</figure>
+
+<p>Reading it: the architecture name decides everything. A natively implemented architecture on the default <code>--model-impl auto</code> takes the green path and is correct today. Everything else lands in <code>resolve_transformers_arch</code>, which composes a backend class name from three independent facts; only the combination &ldquo;pooling model&rdquo; <b>and</b> &ldquo;name says classification&rdquo; reaches the yellow class, and constructing it now ends at the red node instead of building a pooler. The two other suffixes, <code>ForCausalLM</code> and <code>EmbeddingModel</code>, are untouched &mdash; which is why the test asserts that neither inherits the guard.</p>
+
+<figure>
+<svg viewBox="0 0 940 540" role="img" aria-labelledby="fig2-title fig2-desc" xmlns="http://www.w3.org/2000/svg">
+  <title id="fig2-title">Before and after, for one reward-model deployment</title>
+  <desc id="fig2-desc">Two parallel columns. The left column, before, shows the loader mapping score.weight to classifier.weight, the ignore list dropping it with no log line, the server starting healthy, and an embeddings request returning 1024 normalized floats with the head never applied. The right column, after, shows the constructor raising a ValueError that names the architecture and the alternatives, the server refusing to start, the operator dropping the transformers model-impl flag, and the native class returning one scalar reward.</desc>
+  <defs>
+    <marker id="arrow2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"/>
+    </marker>
+  </defs>
+  <g color="#8b949e">
+
+  <text class="svg-title" x="30" y="24">Before: silent wrong answer</text>
+  <text class="svg-title" x="510" y="24">After: diagnosable failure</text>
+
+  <rect class="svg-box" x="30" y="40" width="390" height="46" rx="6"/>
+  <text class="svg-label" x="44" y="60">Load Skywork-Reward-V2-Qwen3-0.6B</text>
+  <text class="svg-label" x="44" y="76">--model-impl transformers</text>
+  <line class="svg-edge" x1="225" y1="86" x2="225" y2="110" marker-end="url(#arrow2)"/>
+
+  <rect class="svg-box" x="30" y="110" width="390" height="46" rx="6"/>
+  <text class="svg-label" x="44" y="130">AutoWeightsLoader maps</text>
+  <text class="svg-label" x="44" y="146">score.weight -&gt; classifier.weight</text>
+  <line class="svg-edge" x1="225" y1="156" x2="225" y2="180" marker-end="url(#arrow2)"/>
+
+  <rect class="svg-box" x="30" y="180" width="390" height="46" rx="6"/>
+  <text class="svg-label" x="44" y="200">ignore_unexpected_prefixes drops it,</text>
+  <text class="svg-label" x="44" y="216">no log line, no warning</text>
+  <line class="svg-edge" x1="225" y1="226" x2="225" y2="250" marker-end="url(#arrow2)"/>
+
+  <rect class="svg-box" x="30" y="250" width="390" height="30" rx="6"/>
+  <text class="svg-label" x="44" y="270">Server starts, reports healthy</text>
+  <line class="svg-edge" x1="225" y1="280" x2="225" y2="304" marker-end="url(#arrow2)"/>
+
+  <rect class="svg-box" x="30" y="304" width="390" height="30" rx="6"/>
+  <text class="svg-label" x="44" y="324">POST /v1/embeddings</text>
+  <line class="svg-edge" x1="225" y1="334" x2="225" y2="358" marker-end="url(#arrow2)"/>
+
+  <rect class="svg-box" x="30" y="358" width="390" height="30" rx="6"/>
+  <text class="svg-label" x="44" y="378">Pooler(LAST, normalize=True)</text>
+  <line class="svg-edge" x1="225" y1="388" x2="225" y2="412" marker-end="url(#arrow2)"/>
+
+  <rect class="svg-bad" x="30" y="412" width="390" height="46" rx="6"/>
+  <text class="svg-label" x="44" y="432">1024 floats, unit L2 norm;</text>
+  <text class="svg-label" x="44" y="448">head never applied</text>
+
+  <rect class="svg-box" x="510" y="40" width="400" height="46" rx="6"/>
+  <text class="svg-label" x="524" y="60">Load Skywork-Reward-V2-Qwen3-0.6B</text>
+  <text class="svg-label" x="524" y="76">--model-impl transformers</text>
+  <line class="svg-edge" x1="710" y1="86" x2="710" y2="110" marker-end="url(#arrow2)"/>
+
+  <rect class="svg-box" x="510" y="110" width="400" height="46" rx="6"/>
+  <text class="svg-label" x="524" y="130">TransformersForSequenceClassification</text>
+  <text class="svg-label" x="524" y="146">.__init__</text>
+  <line class="svg-edge" x1="710" y1="156" x2="710" y2="180" marker-end="url(#arrow2)"/>
+
+  <rect class="svg-warn" x="510" y="180" width="400" height="78" rx="6"/>
+  <text class="svg-label" x="524" y="200">ValueError names the architecture,</text>
+  <text class="svg-label" x="524" y="216">names num_labels, names</text>
+  <text class="svg-label" x="524" y="232">--model-impl sglang and the</text>
+  <text class="svg-label" x="524" y="248">architecture override</text>
+  <line class="svg-edge" x1="710" y1="258" x2="710" y2="282" marker-end="url(#arrow2)"/>
+
+  <rect class="svg-box" x="510" y="282" width="400" height="30" rx="6"/>
+  <text class="svg-label" x="524" y="302">Server refuses to start</text>
+  <line class="svg-edge" x1="710" y1="312" x2="710" y2="336" marker-end="url(#arrow2)"/>
+
+  <rect class="svg-box" x="510" y="336" width="400" height="30" rx="6"/>
+  <text class="svg-label" x="524" y="356">Operator drops --model-impl transformers</text>
+  <line class="svg-edge" x1="710" y1="366" x2="710" y2="412" marker-end="url(#arrow2)"/>
+
+  <rect class="svg-ok" x="510" y="412" width="400" height="46" rx="6"/>
+  <text class="svg-label" x="524" y="432">Native Qwen3ForSequenceClassification:</text>
+  <text class="svg-label" x="524" y="448">score_and_pool -&gt; 1 scalar reward</text>
+  </g>
+</svg>
+<figcaption>Figure 2. The same reward-model deployment before and after the change.</figcaption>
+</figure>
+
+<p>Reading it: before, the only observable difference between a working reward model and a broken one was the shape and the values of the returned vector &mdash; the load succeeded, the health check passed, and <code>/v1/embeddings</code> answered 200. Nothing in the logs mentioned the dropped head. After, the failure is at startup, in one message, and the message contains the next command to run. The important thing the right-hand column does <i>not</i> claim is that the Transformers backend now serves this checkpoint: the fix routes the operator to a path that works, it does not make this path work.</p>
+
+<h2 id="contract">7. Behavioural contract</h2>
+<p>What callers may rely on after this change:</p>
+<ul>
+  <li>Constructing any of <code>TransformersForSequenceClassification</code>, <code>TransformersMoEForSequenceClassification</code>, <code>TransformersMultiModalForSequenceClassification</code> or <code>TransformersMultiModalMoEForSequenceClassification</code> raises <code>ValueError</code> before any model state is allocated. The message contains <code>config.architectures[0]</code>, the phrase <code>no sequence-classification head</code>, the word <code>num_labels</code>, and <code>--model-impl sglang</code>.</li>
+  <li>Serving a <code>*ForSequenceClassification</code> / <code>*ForRewardModel</code> checkpoint via the Transformers backend fails at server startup rather than at first request.</li>
+  <li>All four classes remain registered in <code>EntryClass</code>, so architecture resolution still maps these names to a class and the error is the backend's own, not a generic &ldquo;architecture not supported&rdquo;.</li>
+  <li>Every other entry class &mdash; all <code>ForCausalLM</code> and all <code>EmbeddingModel</code> variants &mdash; behaves exactly as before, including the dropping of <code>score.*</code> / <code>classifier.*</code> weights when a classification checkpoint is deliberately served as a causal or embedding model.</li>
+</ul>
+<p>Intentionally left unchanged:</p>
+<ul>
+  <li><b>No classification head is added.</b> <code>num_labels</code> is still never read by this backend. Upstream issue sgl-project/sglang#59464 stays open.</li>
+  <li><b><code>normalize</code> still defaults to <code>True</code></b> in <code>EmbeddingMixin</code> (<code>python/sglang/srt/models/transformers.py:1143</code>), and the defensive <code>getattr</code> around it is left in place. Both are wrong for a classification head and right for an embedding model; with no head present there is nothing to correct, and changing the embedding default is a separate decision.</li>
+  <li><b><code>ignore_unexpected_prefixes</code> still lists <code>"classifier."</code> and <code>"score."</code></b>, and the four <code>score.</code> / <code>classifier.</code> mapper entries stay. Removing them would turn head weights into <code>model.score.*</code>, which no ignore rule covers, and would break serving a classification checkpoint as a causal or embedding model with <code>No module or parameter named 'model.score'</code>.</li>
+  <li><b>No new server argument or environment variable</b>, and no escape hatch that restores the old output. The old output was numerically meaningless as a score.</li>
+</ul>
+
+<h2 id="testing">8. Testing and verification</h2>
+<p>Added to <code>test/registered/unit/models/test_transformers.py</code> (the existing CPU-only unit test file for this backend, registered with <code>register_cpu_ci(est_time=5, suite="base-a-test-cpu")</code>), class <code>TestSequenceClassificationGuard</code>:</p>
+<ol>
+  <li><code>test_guard_covers_the_classification_entry_classes_only</code> &mdash; every <code>EntryClass</code> whose name ends in <code>ForSequenceClassification</code> subclasses the guarded class and raises <code>ValueError</code> matching <code>no sequence-classification head</code>; every other entry class does <b>not</b> subclass it. The negative half is the point: it turns red if the guard is ever hoisted into <code>EmbeddingMixin</code> or <code>TransformersBase</code>, which would break embedding and causal serving, and the positive half turns red if a fifth classification variant is added without the guard.</li>
+  <li><code>test_message_names_the_architecture_and_a_way_out</code> &mdash; the message carries the checkpoint architecture, <code>num_labels</code>, and <code>--model-impl sglang</code>. Without this the guard could degrade into a bare &ldquo;not supported&rdquo; that tells an operator nothing.</li>
+  <li><code>test_only_classification_checkpoints_resolve_to_the_guarded_class</code> &mdash; pins <code>_get_transformers_backend_arch</code> for four inputs: <code>MistralForSequenceClassification</code> and <code>Qwen2ForRewardModel</code> (pooling) resolve to <code>TransformersForSequenceClassification</code>; <code>MistralModel</code> (pooling) resolves to <code>TransformersEmbeddingModel</code>; <code>MistralForCausalLM</code> (generation) resolves to <code>TransformersForCausalLM</code>. The guard is only worth anything for checkpoints the resolver actually sends to it, so a routing change that redirected a reward checkpoint to <code>TransformersEmbeddingModel</code> would restore the silent wrong answer without tripping tests 1 and 2.</li>
+</ol>
+
+<h3>8.1 What was run</h3>
+<pre><code>/usr/bin/python3.13 -m compileall -q \
+  python/sglang/srt/models/transformers.py \
+  test/registered/unit/models/test_transformers.py
+
+/workshop/tools/run-precommit.sh /workshop/work/59464 \
+  python/sglang/srt/models/transformers.py \
+  test/registered/unit/models/test_transformers.py \
+  docs/docs/supported-models/transformers_fallback.mdx</code></pre>
+<p>Both clean (<code>ruff-format</code> rewrote the test file once; re-running was clean).</p>
+<p>Three standalone Python checks, none of which import <code>sglang</code>, confirmed the reasoning in this document:</p>
+<ul>
+  <li>Replaying <code>WeightsMapper._map_name</code>'s prefix sort with and without the four <code>score.</code> / <code>classifier.</code> entries, producing the mapping table in &ldquo;Root cause&rdquo;.</li>
+  <li>Replaying <code>TransformersBase.__init_subclass__</code>'s mapper merge over the old and new MROs for all four classes: the merged dictionaries are equal.</li>
+  <li>Replaying the class hierarchy with stub mixins: all four classes raise <code>ValueError</code> from <code>TransformersForSequenceClassification.__init__</code>, and the stand-in <code>TransformersBase.__init__</code> (which asserts if reached) never runs.</li>
+</ul>
+
+<h3>8.2 What was not run, and why</h3>
+<ul>
+  <li><b>The new unit test has not been executed.</b> <code>sglang</code> is not installed in this sandbox and cannot be installed (no GPU, 2 CPUs, ~7 GB RAM), so <code>sglang.srt.models.transformers</code> cannot be imported. The test's logic was validated against standalone replicas of the functions it calls, not against the real imports. A reviewer should run:
+    <pre><code>pytest test/registered/unit/models/test_transformers.py -v</code></pre>
+  </li>
+  <li><b>No server was launched and no checkpoint was loaded</b>, so the startup error has not been observed end to end. A reviewer with a GPU should confirm the before/after on a real reward model:
+    <pre><code># Before this change: starts, and /v1/embeddings returns 1024 normalized floats.
+# After this change: exits with the new ValueError naming Qwen3ForSequenceClassification.
+python3 -m sglang.launch_server \
+  --model-path Skywork/Skywork-Reward-V2-Qwen3-0.6B \
+  --model-impl transformers \
+  --is-embedding \
+  --port 30000
+
+# Unaffected control: the native path, which returns a scalar reward.
+python3 -m sglang.launch_server \
+  --model-path Skywork/Skywork-Reward-V2-Qwen3-0.6B \
+  --is-embedding \
+  --port 30000</code></pre>
+  </li>
+  <li><b>No accuracy or performance measurement.</b> This change adds no compute path, so there is nothing to measure.</li>
+</ul>
+
+<h2 id="risk">9. Risk, blast radius and rollback</h2>
+<p>Blast radius is narrow and hardware-independent: the change touches only the four <code>Transformers*ForSequenceClassification</code> entry classes, one comment, and one docs page. No kernel, attention backend, quantization path, or accelerator-specific code is involved, so CUDA, ROCm, XPU and NPU behave identically.</p>
+<p>The behavioural risk is the deliberate one: a deployment that is currently serving a <code>*ForSequenceClassification</code> checkpoint through the Transformers backend will stop starting. That deployment is returning normalized pooled embeddings where it reports classification scores, so failing is the intended outcome; the error message carries the two supported alternatives. No test in <code>test/registered/</code> serves a classification checkpoint through this backend &mdash; <code>test_transformers_models.py</code>, <code>test_transformers_backend_eval.py</code> and <code>test_weight_loader_v2_e2e.py</code> all use generation models &mdash; so CI is unaffected.</p>
+<p>Secondary risk: the re-parenting of the three variant classes changes their MRO and therefore, in principle, the merged <code>hf_to_sglang_mapper</code>. This was checked offline and is byte-identical, and is in any case unreachable while the constructor raises.</p>
+<p>Rollback is a single revert of the commit. Reverting restores the old silent behaviour exactly &mdash; the ignore list, the mapper and <code>EmbeddingMixin</code> were not modified.</p>
+
+<h2 id="references">10. References</h2>
+<ul>
+  <li>Upstream issue: <a href="https://github.com/sgl-project/sglang/issues/59464">sgl-project/sglang#59464</a></li>
+  <li><code>python/sglang/srt/models/transformers.py</code> &mdash; the Transformers backend; entry classes at the bottom of the file, <code>TransformersBase.hf_to_sglang_mapper</code> at line 541, <code>ignore_unexpected_prefixes</code> at line 595, <code>EmbeddingMixin</code> at line 1135, the guard at lines 1659-1705.</li>
+  <li><code>python/sglang/srt/model_loader/utils.py:72-100</code> &mdash; <code>_is_sequence_classification_model</code> and <code>_get_transformers_backend_arch</code>, the routing that selects these classes.</li>
+  <li><code>python/sglang/srt/model_loader/auto_loader.py:82-113, 195-198, 275-281</code> &mdash; <code>WeightsMapper._map_name</code> and the unlogged <code>ignore_unexpected_prefixes</code> branch.</li>
+  <li><code>python/sglang/srt/models/qwen3_classification.py:132-151</code> &mdash; the native reference implementation of a correct classification head.</li>
+  <li><code>python/sglang/srt/layers/pooler.py:163-238</code> &mdash; <code>score_and_pool</code>, the shared head-plus-pooling helper a future head implementation should reuse.</li>
+  <li><code>python/sglang/srt/configs/embedding_model_spec.py:267-286</code> &mdash; <code>_classification_spec</code>, which declares <code>normalize=False</code> for the family.</li>
+  <li><code>python/sglang/srt/configs/model_config.py:2977-3009</code> &mdash; <code>is_generation_model</code>, which decides whether an architecture is a pooling model without <code>--is-embedding</code>.</li>
+  <li><code>docs/docs/supported-models/transformers_fallback.mdx</code> &mdash; the page whose capability claim this branch corrects.</li>
+  <li>Repo rules followed: <code>.claude/rules/comment-style.md</code>, <code>.claude/rules/general-code-style.md</code>, <code>.claude/rules/unit-test-admission.md</code>, <code>.claude/rules/no-getattr-defensive.md</code>, and the <code>write-sglang-test</code> skill plus <code>test/registered/unit/README.md</code> for test placement and CI registration.</li>
+</ul>
+
+</body>
+</html>
