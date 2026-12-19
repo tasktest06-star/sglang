@@ -1,0 +1,663 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Issue 59463 — Sliding-window attention for Phi-3 and Starcoder2</title>
+<style>
+  :root {
+    --bg: #ffffff;
+    --fg: #1b1f24;
+    --muted: #57606a;
+    --line: #d0d7de;
+    --code-bg: #f6f8fa;
+    --accent: #0969da;
+    --warn-bg: #fff8c5;
+    --warn-line: #d4a72c;
+    --box: #f6f8fa;
+    --box-line: #57606a;
+    --box-bad: #ffebe9;
+    --box-bad-line: #cf222e;
+    --box-good: #dafbe1;
+    --box-good-line: #1a7f37;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0d1117;
+      --fg: #e6edf3;
+      --muted: #9198a1;
+      --line: #30363d;
+      --code-bg: #161b22;
+      --accent: #4493f8;
+      --warn-bg: #282215;
+      --warn-line: #9e6a03;
+      --box: #161b22;
+      --box-line: #9198a1;
+      --box-bad: #3c1618;
+      --box-bad-line: #f85149;
+      --box-good: #0f2d19;
+      --box-good-line: #3fb950;
+    }
+  }
+  html { background: var(--bg); }
+  body {
+    margin: 0 auto; padding: 2rem 1.25rem 5rem; max-width: 60rem;
+    background: var(--bg); color: var(--fg);
+    font-family: -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 16px; line-height: 1.6;
+  }
+  h1 { font-size: 1.9rem; line-height: 1.25; margin: 0 0 .5rem; }
+  h2 { font-size: 1.4rem; margin: 2.5rem 0 .75rem; padding-bottom: .3rem; border-bottom: 1px solid var(--line); }
+  h3 { font-size: 1.1rem; margin: 1.75rem 0 .5rem; }
+  p, li { margin: .5rem 0; }
+  a { color: var(--accent); }
+  code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: .88em;
+         background: var(--code-bg); padding: .12em .32em; border-radius: 4px; }
+  pre { background: var(--code-bg); border: 1px solid var(--line); border-radius: 6px;
+        padding: .85rem 1rem; overflow-x: auto; }
+  pre code { background: none; padding: 0; font-size: .85rem; line-height: 1.5; }
+  table { border-collapse: collapse; width: 100%; margin: 1rem 0; font-size: .95rem; }
+  th, td { border: 1px solid var(--line); padding: .45rem .6rem; text-align: left; vertical-align: top; }
+  th { background: var(--code-bg); }
+  nav { background: var(--code-bg); border: 1px solid var(--line); border-radius: 6px; padding: .75rem 1rem; }
+  nav ol { margin: .25rem 0; padding-left: 1.3rem; }
+  figure { margin: 1.25rem 0; }
+  figcaption { color: var(--muted); font-size: .9rem; margin-top: .4rem; }
+  svg { max-width: 100%; height: auto; }
+  .note { background: var(--warn-bg); border-left: 4px solid var(--warn-line); padding: .7rem 1rem; border-radius: 0 6px 6px 0; }
+  .meta { color: var(--muted); font-size: .95rem; }
+</style>
+</head>
+<body>
+
+<h1>Sliding-window attention for Phi-3 and Starcoder2</h1>
+<p class="meta">Branch documentation for upstream issue
+<a href="https://github.com/sgl-project/sglang/issues/59463">sgl-project/sglang#59463</a>.</p>
+
+<nav aria-label="Table of contents">
+  <strong>Contents</strong>
+  <ol>
+    <li><a href="#summary">Summary</a></li>
+    <li><a href="#background">Background</a></li>
+    <li><a href="#root-cause">Root cause / motivation</a></li>
+    <li><a href="#before">Code walkthrough — before</a></li>
+    <li><a href="#after">Code walkthrough — after</a></li>
+    <li><a href="#flowcharts">Flowcharts</a></li>
+    <li><a href="#contract">Behavioural contract</a></li>
+    <li><a href="#testing">Testing and verification</a></li>
+    <li><a href="#risk">Risk, blast radius and rollback</a></li>
+    <li><a href="#references">References</a></li>
+  </ol>
+</nav>
+
+<h2 id="summary">Summary</h2>
+<p>Upstream issue 59463 reports that SGLang runs full causal attention for checkpoints that
+declare a sliding window: <code>microsoft/Phi-3-mini-4k-instruct</code>
+(<code>sliding_window=2047</code>, <code>max_position_embeddings=4096</code>),
+<code>bigcode/starcoder2-3b</code> (<code>sliding_window=4096</code>) and
+<code>mistralai/Mistral-7B-Instruct-v0.1</code> (<code>sliding_window=4096</code>). The reporter saw
+outputs matching Hugging Face below the window and degrading past it. This branch gives
+<code>Phi3ForCausalLM</code> and <code>Starcoder2ForCausalLM</code> the window their configs state,
+both on every windowed layer and on the model-level query the runner reads, and leaves every other
+architecture — plain Llama included — byte-for-byte unchanged. Mistral and the generic Transformers
+fallback are deliberately not changed; the reasons are in
+<a href="#contract">Behavioural contract</a>.</p>
+
+<table>
+  <tr><th>Field</th><th>Value</th></tr>
+  <tr><td>Issue</td><td>sgl-project/sglang#59463</td></tr>
+  <tr><td>Upstream link</td><td><a href="https://github.com/sgl-project/sglang/issues/59463">https://github.com/sgl-project/sglang/issues/59463</a></td></tr>
+  <tr><td>Branch</td><td><code>issue-59463-sliding-window</code></td></tr>
+  <tr><td>Type</td><td>Fix</td></tr>
+  <tr><td>Affected modules</td><td><code>python/sglang/srt/models/llama.py</code>,
+    <code>python/sglang/srt/models/starcoder2.py</code>,
+    <code>python/sglang/srt/models/utils.py</code>,
+    <code>test/registered/unit/models/test_attention_layer_construction.py</code></td></tr>
+</table>
+
+<h2 id="background">Background</h2>
+<p>A sliding-window (SWA) layer attends only to the most recent tokens instead of the whole prefix.
+Hugging Face states the window as <code>config.sliding_window</code>, counting the current token:
+<code>sliding_window=2047</code> means a query sees itself plus 2046 earlier tokens. SGLang counts
+only the tokens <em>before</em> the current one, so its value is one less. Two comments in the tree
+state that convention: <code>python/sglang/srt/layers/attention/flashattention_backend.py:2073</code>
+("we don't do <code>layer.sliding_window_size - 1</code> since in
+<code>model.get_attention_sliding_window_size()</code> we already <code>- 1</code>") and
+<code>python/sglang/srt/model_executor/pool_configurator.py:209-211</code> ("the target's
+<code>sliding_window_size</code> counts the tokens before the current one (Muse: config window
+2048 -&gt; 2047)").</p>
+
+<p>Serving a windowed model takes two statements from the model code, and both are mandatory:</p>
+<ol>
+  <li><strong>Per layer.</strong> Each <code>RadixAttention</code> carries its own window
+    (<code>python/sglang/srt/layers/radix_attention.py:70</code> and <code>:110</code>, where
+    <code>sliding_window_size or -1</code> makes <code>-1</code> and <code>None</code> both mean
+    "no window"). Attention backends read <code>layer.sliding_window_size</code> per layer, so an
+    interleaved model can mix windowed and full layers.</li>
+  <li><strong>Per model.</strong> <code>resolve_sliding_window_size</code>
+    (<code>python/sglang/srt/model_executor/model_runner_components/load_model_utils.py:221-234</code>)
+    asks the model class for <code>get_attention_sliding_window_size()</code> and stores the answer
+    on the runner. Backends build their window rails and SWA metadata from that one number.</li>
+</ol>
+
+<p class="note">If a model builds windowed layers but answers no model-level window, the Triton
+backend builds no rail and the first extend fails the assertion at
+<code>python/sglang/srt/layers/attention/triton_backend.py:2117-2121</code>: "layer N is a
+sliding-window layer but this extend forward built no window_kv_indices". The two halves have to
+agree, which is why this change puts both in the same class.</p>
+
+<p>The repo decides <em>which</em> layers slide as follows:</p>
+<ul>
+  <li><code>mixed_sliding_layer_types</code>
+    (<code>python/sglang/srt/configs/model_config.py:3303-3320</code>) calls a config interleaved only
+    when <code>sliding_window</code> is truthy <strong>and</strong> the first
+    <code>num_hidden_layers</code> entries of <code>layer_types</code> contain both
+    <code>"sliding_attention"</code> and <code>"full_attention"</code>. That, or a listed
+    architecture, is what makes <code>ModelConfig.is_hybrid_swa</code> true and brings in the split
+    full/SWA KV pool.</li>
+  <li><code>layer_types</code> holding a single kind, or absent, is not interleaved. Model code reads
+    <code>layer_types[layer_id]</code> itself when it wants a per-layer answer, as
+    <code>python/sglang/srt/models/olmo2.py:127-131</code> does.</li>
+  <li><code>sliding_window</code> absent, <code>None</code> or <code>0</code> means no window
+    anywhere.</li>
+  <li><code>use_sliding_window=False</code> means the window is off. Qwen-family configs carry that
+    flag and their <code>__post_init__</code> nulls <code>sliding_window</code> when it is false —
+    <code>python/sglang/srt/hf_transformers/common.py:289-296</code> documents exactly this
+    behaviour, and <code>python/sglang/srt/configs/flint.py:97</code> and
+    <code>python/sglang/srt/configs/iquest_q1.py:131</code> do the same for their own configs.</li>
+</ul>
+
+<p>The established way to express all of this is a module-level
+<code>get_attention_sliding_window_size(config)</code> returning
+<code>config.sliding_window - 1</code>, a per-layer decision in the attention
+<code>__init__</code>, and a model method of the same name.
+<code>gemma2.py:54-55,175-186,405-406</code>, <code>olmo2.py:61-62,127-154,424-425</code>,
+<code>exaone4.py:52-56,166-193,513-514</code> and <code>mellum.py:121-125,341-371,546-547</code> all
+follow it. This branch follows it too.</p>
+
+<h2 id="root-cause">Root cause / motivation</h2>
+<p><code>LlamaAttention</code> built its <code>RadixAttention</code> with no
+<code>sliding_window_size</code> argument, so the parameter took its default of <code>-1</code>,
+which means unwindowed. The file contained no occurrence of <code>sliding_window</code> at all, and
+<code>Phi3ForCausalLM</code> inherited that silence. <code>Starcoder2Attention</code> had the same
+omission. Neither class defined <code>get_attention_sliding_window_size</code>, so
+<code>resolve_sliding_window_size</code> fell through to its config branches, which only fire for a
+hybrid-SWA model or one with an <code>attention_chunk_size</code> — neither is true of a Phi-3 or
+Starcoder2 config. The result: full causal attention on every layer, no warning, and output that
+tracks Hugging Face only while the prompt stays inside the window.</p>
+<p>The issue is specific about the symptom: outputs match Hugging Face below 2047 tokens and collapse
+into gibberish beyond it. That is the signature of a window the serving engine never applied.</p>
+
+<h2 id="before">Code walkthrough — before</h2>
+<p><code>python/sglang/srt/models/llama.py:241-249</code> (as on <code>main</code>):</p>
+<pre><code>        self.attn = RadixAttention(
+            self.num_heads,
+            self.head_dim,
+            self.scaling,
+            num_kv_heads=self.num_kv_heads,
+            layer_id=layer_id,
+            quant_config=quant_config,
+            prefix=add_prefix("attn", prefix),
+        )</code></pre>
+<p>No <code>sliding_window_size</code> argument, so every Llama-family layer — Phi-3's included — is
+unwindowed.</p>
+
+<p><code>python/sglang/srt/models/starcoder2.py:111-119</code> (as on <code>main</code>):</p>
+<pre><code>        self.attn = RadixAttention(
+            self.num_heads,
+            self.head_dim,
+            self.scaling,
+            num_kv_heads=self.num_kv_heads,
+            layer_id=layer_id,
+            quant_config=quant_config,
+            prefix=f"{prefix}.attn",
+        )</code></pre>
+<p>The same omission, and <code>Starcoder2Config.sliding_window</code> is read nowhere else in the
+file.</p>
+
+<p><code>python/sglang/srt/models/llama.py:919-924</code> (as on <code>main</code>) — the whole of
+the Phi-3 architecture:</p>
+<pre><code>class Phi3ForCausalLM(LlamaForCausalLM):
+    # The checkpoint stores qkv_proj and gate_up_proj already fused.
+    packed_modules_mapping = {
+        "qkv_proj": ["qkv_proj"],
+        "gate_up_proj": ["gate_up_proj"],
+    }</code></pre>
+<p>Nothing here answers the runner's window query either.</p>
+
+<h2 id="after">Code walkthrough — after</h2>
+<p><code>python/sglang/srt/models/utils.py:42-57</code> — the shared config reading, placed next to
+the other config helpers in that module so <code>llama.py</code> and <code>starcoder2.py</code> share
+one copy:</p>
+<pre><code>def get_attention_sliding_window_size(config: PretrainedConfig) -&gt; Optional[int]:
+    """The window of an architecture that states one window for all its sliding
+    layers, counted the way SGLang counts it: the tokens before the current one,
+    where HF's ``config.sliding_window`` counts the current one too.
+
+    None when the config states no window, states the window off, or states one
+    no narrower than the context it declares -- a window that reaches the whole
+    declared context masks nothing, so such a checkpoint keeps the
+    full-attention paths it runs on today."""
+    window = getattr(config, "sliding_window", None)
+    if not window or not getattr(config, "use_sliding_window", True):
+        return None
+    max_position = getattr(config, "max_position_embeddings", None)
+    if max_position is not None and window &gt;= max_position:
+        return None
+    return window - 1</code></pre>
+
+<p>Three decisions are worth stating:</p>
+<ul>
+  <li><strong><code>window - 1</code></strong> is the convention every other model in the tree uses,
+    and the one the FlashAttention backend documents at
+    <code>flashattention_backend.py:2073-2086</code>, where the window reaches the kernel as
+    <code>window_size=(layer.sliding_window_size, 0)</code> and FlashAttention's left bound is
+    inclusive of the query.</li>
+  <li><strong><code>use_sliding_window</code></strong> is read, not invented: it is a real Hugging
+    Face field on Qwen-family configs, and honouring it can only ever <em>disable</em> a window, so it
+    cannot widen the blast radius.</li>
+  <li><strong>A window no narrower than <code>max_position_embeddings</code> is no window.</strong> A
+    query at the last position of the declared context still reaches position 0, so the mask is a
+    no-op. This matters because several live checkpoints state such a window:
+    <code>microsoft/phi-4</code> (<code>sliding_window=131072</code>,
+    <code>max_position_embeddings=16384</code>) and
+    <code>microsoft/Phi-3-mini-128k-instruct</code> (<code>262144</code> over <code>131072</code>).
+    Returning <code>None</code> for them keeps those models on exactly the code path they run today
+    instead of moving them onto SWA metadata for no behavioural gain. The assumption this records: a
+    user who raises <code>--context-length</code> past <code>max_position_embeddings</code> on such a
+    checkpoint gets full attention where Hugging Face would start masking.</li>
+</ul>
+
+<p><code>python/sglang/srt/models/utils.py:60-73</code> — the per-layer answer:</p>
+<pre><code>def layer_sliding_window_size(config: PretrainedConfig, layer_id: int) -&gt; int:
+    """``get_attention_sliding_window_size`` for one layer of such an
+    architecture, as ``RadixAttention`` takes it.
+
+    ``layer_types`` states every layer's kind when the config carries it, an
+    all-sliding schedule included, so it decides which layers slide; a config
+    that carries none states one schedule for the whole model."""
+    window = get_attention_sliding_window_size(config)
+    if window is None:
+        return -1
+    layer_types = getattr(config, "layer_types", None)
+    if layer_types and layer_id &lt; len(layer_types):
+        return window if layer_types[layer_id] == "sliding_attention" else -1
+    return window</code></pre>
+<p><code>layer_types</code> is honoured because recent <code>transformers</code> releases write every
+layer's kind into it, so a config that lists <code>"full_attention"</code> for a layer must not get a
+window there. When the list mixes both kinds, <code>ModelConfig</code> also calls the model hybrid
+SWA and <code>check_layer_types_hybrid_swa_split</code>
+(<code>python/sglang/srt/model_executor/model_runner_components/layer_setup.py:187-207</code>)
+cross-checks the per-layer windows the model built against the KV pool split — so this rule is
+verified at startup rather than trusted.</p>
+
+<p><code>python/sglang/srt/models/llama.py:189</code> and <code>:252</code> — the window becomes a
+parameter of <code>LlamaAttention</code>, defaulted to the unwindowed value, exactly as
+<code>mellum.py:154,243</code> does for its attention:</p>
+<pre><code>        sliding_window_size: int = -1,</code></pre>
+<pre><code>            sliding_window_size=sliding_window_size,</code></pre>
+
+<p><code>python/sglang/srt/models/llama.py:925-945</code> — Phi-3 gets the attention class that
+fills it in, and the two-line subclasses that route the model to it.
+<code>LlamaDecoderLayer.attention_cls</code> and <code>LlamaModel.decoder_layer_cls</code> already
+exist as extension points, so no shared code changes behaviour:</p>
+<pre><code>class Phi3Attention(LlamaAttention):
+    """Attention of a Phi-3 layer, which attends over `config.sliding_window`.
+
+    The plain Llama layer stays unwindowed: a Llama config that states a window
+    either states it per layer, or states one the architecture ignores."""
+
+    def __init__(self, config: LlamaConfig, layer_id: int = 0, **kwargs) -&gt; None:
+        super().__init__(
+            config=config,
+            layer_id=layer_id,
+            sliding_window_size=layer_sliding_window_size(config, layer_id),
+            **kwargs,
+        )
+
+
+class Phi3DecoderLayer(LlamaDecoderLayer):
+    attention_cls = Phi3Attention
+
+
+class Phi3Model(LlamaModel):
+    decoder_layer_cls = Phi3DecoderLayer</code></pre>
+<p>A subclass chain is used instead of reading the window inside <code>LlamaAttention</code> because
+the read must not reach the architectures that share that class:
+<code>Llama4ForCausalLM</code>, <code>LlamaForCausalLMEagle3</code>,
+<code>Ministral3ForCausalLM</code>, <code>Ernie4ForCausalLM</code>, <code>NemotronNas</code>,
+<code>phi4mm</code> and others all build <code>LlamaAttention</code> or inherit
+<code>LlamaForCausalLM</code>, and none of them answers the runner's window query the way a windowed
+model must.</p>
+
+<p><code>python/sglang/srt/models/llama.py:955-966</code> — the other half, on the class that owns
+the layers:</p>
+<pre><code>    def _init_model(
+        self,
+        config: LlamaConfig,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
+    ):
+        return Phi3Model(config, quant_config=quant_config, prefix=prefix)
+
+    def get_attention_sliding_window_size(self) -&gt; Optional[int]:
+        # The runner reads this for the window its attention backend rails on;
+        # it must answer what Phi3Attention gave its windowed layers.
+        return get_attention_sliding_window_size(self.config)</code></pre>
+<p><code>get_attention_sliding_window_size</code> is added to <code>Phi3ForCausalLM</code> and
+<strong>not</strong> to <code>LlamaForCausalLM</code>, because
+<code>resolve_sliding_window_size</code> prefers the model method over everything else: putting it on
+the base class would make <code>Llama4ForCausalLM</code> answer <code>None</code> and lose the
+<code>attention_chunk_size</code> window it resolves today through the third branch of that
+function.</p>
+
+<p><code>python/sglang/srt/models/starcoder2.py:121</code> and <code>:307-310</code> — the same two
+statements, in a file whose attention, decoder layer, model and causal-LM class are all its own:</p>
+<pre><code>            sliding_window_size=layer_sliding_window_size(config, layer_id),</code></pre>
+<pre><code>    def get_attention_sliding_window_size(self) -&gt; Optional[int]:
+        # The runner reads this for the window its attention backend rails on;
+        # it must answer what Starcoder2Attention gave its windowed layers.
+        return get_attention_sliding_window_size(self.config)</code></pre>
+
+<h2 id="flowcharts">Flowcharts</h2>
+
+<figure>
+<svg viewBox="0 0 880 540" role="img" aria-labelledby="flow1-title flow1-desc" xmlns="http://www.w3.org/2000/svg">
+  <title id="flow1-title">Where a sliding window comes from and where it must arrive</title>
+  <desc id="flow1-desc">The Hugging Face config feeds one helper in models/utils.py. One branch
+  gives each attention layer its window; the other answers the model-level query that the runner
+  stores. Both reach the attention backend, which needs them to agree.</desc>
+  <defs>
+    <marker id="arrow1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"/>
+    </marker>
+  </defs>
+  <g color="var(--box-line)" fill="var(--box)" stroke="var(--box-line)" stroke-width="1.5"
+     font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="13">
+    <rect x="240" y="12" width="400" height="56" rx="6"/>
+    <rect x="240" y="108" width="400" height="56" rx="6"/>
+    <rect x="40" y="204" width="360" height="56" rx="6"/>
+    <rect x="480" y="204" width="360" height="56" rx="6"/>
+    <rect x="40" y="300" width="360" height="56" rx="6"/>
+    <rect x="480" y="300" width="360" height="56" rx="6"/>
+    <rect x="480" y="384" width="360" height="40" rx="6"/>
+    <rect x="240" y="464" width="400" height="56" rx="6"/>
+  </g>
+  <g fill="var(--fg)" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="12.5" text-anchor="middle">
+    <text x="440" y="33">HF config: sliding_window, layer_types,</text>
+    <text x="440" y="52">use_sliding_window, max_position_embeddings</text>
+    <text x="440" y="129">models/utils.py</text>
+    <text x="440" y="148">get_attention_sliding_window_size(config) -&gt; window-1 | None</text>
+    <text x="220" y="225">layer_sliding_window_size(config, layer_id)</text>
+    <text x="220" y="244">-&gt; window | -1</text>
+    <text x="660" y="225">Phi3ForCausalLM / Starcoder2ForCausalLM</text>
+    <text x="660" y="244">get_attention_sliding_window_size()</text>
+    <text x="220" y="321">Phi3Attention / Starcoder2Attention</text>
+    <text x="220" y="340">RadixAttention(sliding_window_size=...)</text>
+    <text x="660" y="321">resolve_sliding_window_size: model method,</text>
+    <text x="660" y="340">else hybrid-SWA config, else attention_chunk_size</text>
+    <text x="660" y="409">ModelRunner.sliding_window_size</text>
+    <text x="440" y="485">Attention backend</text>
+    <text x="440" y="504">per-layer mask + window rail (both halves must agree)</text>
+  </g>
+  <g color="var(--box-line)" stroke="currentColor" stroke-width="1.5" fill="none" marker-end="url(#arrow1)">
+    <line x1="440" y1="68" x2="440" y2="104"/>
+    <path d="M 340 164 L 340 184 L 220 184 L 220 200"/>
+    <path d="M 540 164 L 540 184 L 660 184 L 660 200"/>
+    <line x1="220" y1="260" x2="220" y2="296"/>
+    <line x1="660" y1="260" x2="660" y2="296"/>
+    <line x1="660" y1="356" x2="660" y2="380"/>
+    <path d="M 220 356 L 220 430 L 380 430 L 380 460"/>
+    <path d="M 660 424 L 660 440 L 500 440 L 500 460"/>
+  </g>
+</svg>
+<figcaption>Figure 1. One config read feeds both halves of the window contract.</figcaption>
+</figure>
+
+<p>Reading it: the per-layer branch decides each <code>RadixAttention</code>'s mask; the model-method
+branch decides the runner-wide number the backend builds its rails and SWA metadata from. Both
+branches call the same helper, so they cannot disagree — which is the property the Triton assertion
+at <code>triton_backend.py:2117-2121</code> demands.</p>
+
+<figure>
+<svg viewBox="0 0 880 420" role="img" aria-labelledby="flow2-title flow2-desc" xmlns="http://www.w3.org/2000/svg">
+  <title id="flow2-title">One decode step on Phi-3-mini-4k, before and after</title>
+  <desc id="flow2-desc">Before, the stated window of 2047 was never read, the layer kept the default
+  of minus one, the runner reported no window, and attention covered the whole prefix. After, the
+  layer gets 2046 and the runner reports 2046, so attention covers the last 2047 tokens.</desc>
+  <defs>
+    <marker id="arrow2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="currentColor"/>
+    </marker>
+  </defs>
+  <text x="215" y="24" fill="var(--fg)" font-family="-apple-system, sans-serif" font-size="15" font-weight="700" text-anchor="middle">Before: window dropped</text>
+  <text x="665" y="24" fill="var(--fg)" font-family="-apple-system, sans-serif" font-size="15" font-weight="700" text-anchor="middle">After: window applied</text>
+  <g color="var(--box-bad-line)" fill="var(--box-bad)" stroke="var(--box-bad-line)" stroke-width="1.5">
+    <rect x="30" y="44" width="370" height="44" rx="6"/>
+    <rect x="30" y="140" width="370" height="44" rx="6"/>
+    <rect x="30" y="228" width="370" height="44" rx="6"/>
+    <rect x="30" y="320" width="370" height="60" rx="6"/>
+  </g>
+  <g color="var(--box-good-line)" fill="var(--box-good)" stroke="var(--box-good-line)" stroke-width="1.5">
+    <rect x="480" y="44" width="370" height="44" rx="6"/>
+    <rect x="480" y="140" width="370" height="44" rx="6"/>
+    <rect x="480" y="228" width="370" height="44" rx="6"/>
+    <rect x="480" y="320" width="370" height="60" rx="6"/>
+  </g>
+  <g fill="var(--fg)" font-family="ui-monospace, SFMono-Regular, Consolas, monospace" font-size="12.5" text-anchor="middle">
+    <text x="215" y="71">config.sliding_window = 2047</text>
+    <text x="215" y="167">RadixAttention(default -1)</text>
+    <text x="215" y="255">runner.sliding_window_size = None</text>
+    <text x="215" y="347">full causal attention over</text>
+    <text x="215" y="366">the whole prefix</text>
+    <text x="665" y="71">config.sliding_window = 2047</text>
+    <text x="665" y="167">RadixAttention(sliding_window_size=2046)</text>
+    <text x="665" y="255">runner.sliding_window_size = 2046</text>
+    <text x="665" y="347">attention over the last 2047 tokens;</text>
+    <text x="665" y="366">HF parity past the window</text>
+  </g>
+  <g color="var(--box-bad-line)" stroke="currentColor" stroke-width="1.5" fill="none" marker-end="url(#arrow2)" stroke-dasharray="6 5">
+    <line x1="215" y1="88" x2="215" y2="136"/>
+  </g>
+  <text x="228" y="118" fill="var(--muted)" font-family="-apple-system, sans-serif" font-size="11.5" text-anchor="start">never read</text>
+  <g color="var(--box-bad-line)" stroke="currentColor" stroke-width="1.5" fill="none" marker-end="url(#arrow2)">
+    <path d="M 150 184 L 150 300 L 170 300 L 170 316"/>
+    <path d="M 290 272 L 290 300 L 265 300 L 265 316"/>
+  </g>
+  <g color="var(--box-good-line)" stroke="currentColor" stroke-width="1.5" fill="none" marker-end="url(#arrow2)">
+    <line x1="665" y1="88" x2="665" y2="136"/>
+    <path d="M 560 88 L 560 110 L 760 110 L 760 136"/>
+    <path d="M 600 184 L 600 300 L 620 300 L 620 316"/>
+    <path d="M 740 272 L 740 300 L 715 300 L 715 316"/>
+  </g>
+  <line x1="440" y1="34" x2="440" y2="392" stroke="var(--line)" stroke-width="1.5" stroke-dasharray="4 4"/>
+</svg>
+<figcaption>Figure 2. Before and after, for one decode step on Phi-3-mini-4k.</figcaption>
+</figure>
+
+<p>Reading it: the only difference at serving time is the mask and the metadata built for it. The KV
+cache is untouched — <code>kv_cache_builder.py:470-474</code> forwards a window to the prefix tree
+only for a hybrid-SWA model, and Phi-3 is not one, so the full KV of every token is still stored and
+still reusable as a prefix. The window is applied at attention time only.</p>
+
+<h2 id="contract">Behavioural contract</h2>
+<p>What callers may rely on after this change:</p>
+<ul>
+  <li><code>Phi3ForCausalLM</code> and <code>Starcoder2ForCausalLM</code> apply the window their
+    config states, on every layer the config does not call <code>"full_attention"</code>, and report
+    the same window to the runner. <code>sliding_window - 1</code> is the reported value.</li>
+  <li>A config with no <code>sliding_window</code>, with <code>sliding_window</code>
+    <code>None</code> or <code>0</code>, with <code>use_sliding_window=False</code>, or with a window
+    no narrower than <code>max_position_embeddings</code> produces exactly today's behaviour: window
+    <code>-1</code> on every layer and <code>None</code> from the model method.</li>
+  <li>The KV cache layout, the prefix cache, scheduler admission and the memory pools are unchanged.
+    A non-hybrid windowed model keeps one full KV pool; the window costs no memory and saves
+    none.</li>
+  <li><code>--disable-hybrid-swa-memory</code> is unrelated to this change. It drops the split KV
+    pool for architectures that have one; it never disables an attention window, and Phi-3 and
+    Starcoder2 have no split pool either way.</li>
+</ul>
+
+<p>Intentionally left unchanged:</p>
+<ul>
+  <li><strong><code>LlamaAttention</code> and <code>LlamaForCausalLM</code>.</strong> A plain Llama
+    layer stays unwindowed and <code>LlamaForCausalLM</code> still exposes no
+    <code>get_attention_sliding_window_size</code>. The new <code>sliding_window_size</code>
+    parameter defaults to <code>-1</code>, so every existing caller — including
+    <code>nemotron_nas.py</code>, which constructs <code>LlamaAttention</code> directly — is
+    unaffected.</li>
+  <li><strong><code>MistralForCausalLM</code></strong>
+    (<code>python/sglang/srt/models/mistral.py:33-34</code>), even though
+    <code>mistralai/Mistral-7B-Instruct-v0.1</code> is one of the three checkpoints in the issue. Two
+    multimodal wrappers build it as an inner text model: <code>LlavaMistralForCausalLM</code> passes
+    it the <em>outer</em> <code>LlavaConfig</code>
+    (<code>python/sglang/srt/models/llava.py:621</code>) and <code>PixtralVLM</code> passes a
+    native-format text config (<code>python/sglang/srt/models/pixtral.py:151</code>). In both cases
+    the top-level class, not <code>MistralForCausalLM</code>, is what the runner asks for the window,
+    so windowing the inner model alone produces the half-enabled state that trips the Triton rail
+    assertion. Fixing it properly means adding a delegating
+    <code>get_attention_sliding_window_size</code> to those wrappers — the pattern
+    <code>gemma3_mm.py:306-310</code> uses — and checking what
+    <code>llava-v1.6-mistral-7b</code> and Pixtral's converted config actually carry in
+    <code>sliding_window</code>. That needs the checkpoints, which this change could not fetch, so it
+    is left for a follow-up.</li>
+  <li><strong>The generic Transformers fallback</strong>
+    (<code>TransformersBase._create_attention_instances</code>,
+    <code>python/sglang/srt/models/transformers.py:936-957</code>). It still ignores a window when
+    <code>layer_types</code> is absent. Its existing <code>layer_types</code> branch passes
+    <code>global_sliding_window</code> raw, without the <code>- 1</code> that
+    <code>RadixAttention</code> expects — a convention mismatch inherited from the vLLM code it was
+    ported from. Adding the uniform case with the correct convention would leave two conventions in
+    one function, and correcting the existing branch would change output for every model served
+    through <code>--impl transformers</code> with an interleaved config, which is a second
+    behavioural change the issue did not ask for and that cannot be validated without a GPU. The path
+    also serves arbitrary architectures, so a uniform-window rule there applies to every HF config
+    with a <code>sliding_window</code> key, including ones whose Hugging Face module ignores it.</li>
+  <li><strong><code>torch_native_llama.py</code></strong>, which carries its own
+    <code>LlamaAttention</code> and <code>TorchNativePhi3ForCausalLM</code>. It is a reference
+    implementation and was not touched.</li>
+  <li><strong><code>phi3_small.py</code></strong>, whose window is blocksparse and comes from
+    different config fields.</li>
+</ul>
+
+<h2 id="testing">Testing and verification</h2>
+<p>Added to <code>test/registered/unit/models/test_attention_layer_construction.py</code> (CPU gate,
+<code>register_cpu_ci(est_time=10, suite="base-a-test-cpu")</code>, already registered at the top of
+that file):</p>
+<ul>
+  <li><code>TestPhi3SlidingWindow.test_the_stated_window_reaches_every_layer_and_the_runner</code> —
+    a Phi-3-mini-4k-style <code>Phi3Config</code> gives every layer <code>2046</code> and the model
+    method answers <code>2046</code>.</li>
+  <li><code>TestPhi3SlidingWindow.test_a_window_reaching_the_declared_context_is_no_window</code> —
+    <code>262144</code> over a <code>131072</code> context gives <code>-1</code> and
+    <code>None</code>.</li>
+  <li><code>TestPhi3SlidingWindow.test_layer_types_decide_which_layers_slide</code> — with
+    <code>layer_types = ["sliding_attention", "full_attention"]</code> the windows are
+    <code>[2046, -1]</code>.</li>
+  <li><code>TestLlamaStaysUnwindowed.test_a_llama_layer_takes_no_window_from_its_config</code> — a
+    <code>LlamaConfig</code> gives <code>-1</code> whether or not it states a window.</li>
+  <li><code>TestLlamaStaysUnwindowed.test_llama_states_no_window_to_the_runner</code> —
+    <code>LlamaForCausalLM</code> exposes no <code>get_attention_sliding_window_size</code>, which is
+    what keeps Llama 4 on its <code>attention_chunk_size</code> window.</li>
+  <li><code>TestStarcoder2SlidingWindow</code> — the same two-sided check for a
+    starcoder2-3b-style config, plus the <code>sliding_window=None</code> case.</li>
+</ul>
+
+<p>What was run:</p>
+<pre><code>/workshop/tools/run-precommit.sh /workshop/work/59463 \
+  python/sglang/srt/models/llama.py \
+  python/sglang/srt/models/starcoder2.py \
+  python/sglang/srt/models/utils.py \
+  test/registered/unit/models/test_attention_layer_construction.py
+/usr/bin/python3.13 -m compileall -q &lt;the same four files&gt;</code></pre>
+<p>Both are clean. A standalone script re-derived the window for twelve real config shapes
+(Phi-3-mini-4k, Phi-3-mini-128k, phi-4, starcoder2-3b, Mistral-7B-v0.1, a plain Llama config,
+<code>sliding_window=None</code>, <code>sliding_window=0</code>,
+<code>use_sliding_window=False</code>, no <code>max_position_embeddings</code>, all-sliding
+<code>layer_types</code>, all-full <code>layer_types</code>) and matched the expected value in every
+case — but that script ran a <em>copy</em> of the helper logic, because the sandbox cannot import
+<code>sglang</code>.</p>
+
+<p>What was <strong>not</strong> run, and why:</p>
+<ul>
+  <li><strong>The new unit test.</strong> The sandbox has no GPU and <code>sglang</code> is not
+    installed and cannot be installed there, so nothing that imports <code>sglang.srt</code> can
+    execute. A reviewer should run:
+    <pre><code>pytest test/registered/unit/models/test_attention_layer_construction.py -v</code></pre></li>
+  <li><strong>Any generation.</strong> No checkpoint and no accelerator were available, so the claim
+    that output now tracks Hugging Face past the window is argued from the mask convention, not
+    measured. The check that settles the issue is a long-prompt comparison against
+    <code>transformers</code> on <code>microsoft/Phi-3-mini-4k-instruct</code> — a prompt over 2047
+    tokens, greedy decoding, same tokenizer — plus an accuracy run per
+    <code>.claude/rules/prefer-sgl-eval.md</code>:
+    <pre><code>python -m sglang.launch_server --model-path microsoft/Phi-3-mini-4k-instruct
+sgl-eval run gsm8k --base-url http://127.0.0.1:30000/v1 --num-examples 200</code></pre></li>
+  <li><strong>Backend coverage.</strong> Which backends honour the per-layer window was read from the
+    source (FlashAttention, FlashInfer, Triton, aiter, trtllm_mha, torch_native, Intel AMX/XPU,
+    Ascend all read <code>layer.sliding_window_size</code>), not exercised.</li>
+</ul>
+
+<h2 id="risk">Risk, blast radius and rollback</h2>
+<ul>
+  <li><strong>Output changes, by design, for exactly two architectures</strong>: checkpoints served as
+    <code>Phi3ForCausalLM</code> or <code>Starcoder2ForCausalLM</code> whose config states a window
+    narrower than <code>max_position_embeddings</code>. That is the fix. Anyone who tuned prompts or
+    evals against the unwindowed behaviour will see different text.</li>
+  <li><strong>The main hazard is a window applied where it does not belong.</strong> It is contained
+    three ways: the read lives on Phi-3's own attention subclass rather than
+    <code>LlamaAttention</code>, so no other Llama-family architecture can pick it up;
+    <code>layer_types</code> is honoured, so a config that calls a layer
+    <code>"full_attention"</code> keeps it full; and a window no narrower than the declared context is
+    treated as no window, which keeps <code>microsoft/phi-4</code> and the 128k Phi-3 variants on
+    their current path. <code>TestLlamaStaysUnwindowed</code> exists to keep the first of those true.
+    The residual exposure is a <code>Phi3ForCausalLM</code> or <code>Starcoder2ForCausalLM</code>
+    checkpoint that states a narrow <code>sliding_window</code> its trained behaviour does not
+    actually use; such a checkpoint would now be masked where before it was not.</li>
+  <li><strong>Newly refused configurations.</strong> A windowed layer is rejected outright by the
+    <code>hpc_ops</code> backend (<code>hpc_ops_backend.py:342-345</code>), by Triton's dense one-shot
+    prefill (<code>triton_backend.py:2381-2383</code>) and by DCP Triton extend
+    (<code>triton_backend.py:2436-2442</code>). Serving Phi-3 or Starcoder2 in one of those
+    configurations now raises at startup or on the first forward instead of silently running full
+    attention. That is a loud failure rather than a wrong answer, but it is a behaviour change for
+    anyone in that configuration.</li>
+  <li><strong>Hardware and backends affected</strong>: all of them, since the change is in model
+    construction rather than a kernel. No NVIDIA/AMD/NPU-specific code was touched.</li>
+  <li><strong>Performance</strong>: a windowed layer builds extra metadata and a window rail. For
+    Phi-3-mini-4k the window is 2047 of a 4096-token context, so the attention itself does less work
+    past the window; no measurement was taken.
+    <code>TODO: measure decode throughput on an H100 before quoting a number.</code></li>
+  <li><strong>Rollback</strong>: revert the commit. The change is four files and introduces no flag,
+    no env var, no migration and no persisted state. A narrower rollback is to delete the
+    <code>get_attention_sliding_window_size</code> method from the model class <em>and</em> the
+    <code>sliding_window_size=</code> argument from its attention in the same edit — removing only one
+    of the two leaves the half-enabled state the Triton rail assertion rejects.</li>
+</ul>
+
+<h2 id="references">References</h2>
+<ul>
+  <li>Upstream issue:
+    <a href="https://github.com/sgl-project/sglang/issues/59463">https://github.com/sgl-project/sglang/issues/59463</a></li>
+  <li>Window convention:
+    <code>python/sglang/srt/layers/attention/flashattention_backend.py:2073-2086</code>,
+    <code>python/sglang/srt/model_executor/pool_configurator.py:209-211</code></li>
+  <li>Resolution of the model-level window:
+    <code>python/sglang/srt/model_executor/model_runner_components/load_model_utils.py:221-256</code>,
+    <code>python/sglang/srt/model_executor/model_runner.py:1742-1744</code></li>
+  <li>Interleaved vs. uniform: <code>python/sglang/srt/configs/model_config.py:3303-3343</code>,
+    <code>python/sglang/srt/model_executor/model_runner_components/layer_setup.py:187-207</code></li>
+  <li>Models that already follow the pattern: <code>python/sglang/srt/models/gemma2.py</code>,
+    <code>python/sglang/srt/models/olmo2.py</code>, <code>python/sglang/srt/models/exaone4.py</code>,
+    <code>python/sglang/srt/models/mellum.py</code></li>
+  <li>Files changed: <code>python/sglang/srt/models/llama.py</code>,
+    <code>python/sglang/srt/models/starcoder2.py</code>,
+    <code>python/sglang/srt/models/utils.py</code>,
+    <code>test/registered/unit/models/test_attention_layer_construction.py</code></li>
+  <li>Repo rules and skills followed: <code>.claude/rules/comment-style.md</code>,
+    <code>.claude/rules/general-code-style.md</code>,
+    <code>.claude/rules/unit-test-admission.md</code>,
+    <code>.claude/skills/write-sglang-test/SKILL.md</code>,
+    <code>test/registered/unit/README.md</code></li>
+</ul>
+
+</body>
+</html>

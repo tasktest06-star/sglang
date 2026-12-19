@@ -14,9 +14,11 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Optional
 
 import numpy as np
 import torch
+from transformers import PretrainedConfig
 
 from sglang.srt.runtime_context import get_spec
 from sglang.srt.utils import is_npu
@@ -35,6 +37,40 @@ def npu_draft_quant_config(hf_config, quant_config):
     if is_npu() and get_spec().speculative_draft_model_quantization is None:
         return None
     return quant_config
+
+
+def get_attention_sliding_window_size(config: PretrainedConfig) -> Optional[int]:
+    """The window of an architecture that states one window for all its sliding
+    layers, counted the way SGLang counts it: the tokens before the current one,
+    where HF's ``config.sliding_window`` counts the current one too.
+
+    None when the config states no window, states the window off, or states one
+    no narrower than the context it declares -- a window that reaches the whole
+    declared context masks nothing, so such a checkpoint keeps the
+    full-attention paths it runs on today."""
+    window = getattr(config, "sliding_window", None)
+    if not window or not getattr(config, "use_sliding_window", True):
+        return None
+    max_position = getattr(config, "max_position_embeddings", None)
+    if max_position is not None and window >= max_position:
+        return None
+    return window - 1
+
+
+def layer_sliding_window_size(config: PretrainedConfig, layer_id: int) -> int:
+    """``get_attention_sliding_window_size`` for one layer of such an
+    architecture, as ``RadixAttention`` takes it.
+
+    ``layer_types`` states every layer's kind when the config carries it, an
+    all-sliding schedule included, so it decides which layers slide; a config
+    that carries none states one schedule for the whole model."""
+    window = get_attention_sliding_window_size(config)
+    if window is None:
+        return -1
+    layer_types = getattr(config, "layer_types", None)
+    if layer_types and layer_id < len(layer_types):
+        return window if layer_types[layer_id] == "sliding_attention" else -1
+    return window
 
 
 def permute_inv(perm: torch.Tensor) -> torch.Tensor:
