@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Issue 59547: register the weightless RMSNorm weight as a buffer</title>
+<style>
+:root {
+  --bg: #ffffff;
+  --fg: #1b1f24;
+  --muted: #5c6670;
+  --rule: #d7dde3;
+  --code-bg: #f4f6f8;
+  --code-fg: #1b1f24;
+  --accent: #0b5fa5;
+  --box-fill: #eef3f8;
+  --box-stroke: #6d8ba8;
+  --box-text: #16202a;
+  --bad-fill: #fbeceb;
+  --bad-stroke: #b4544c;
+  --good-fill: #eaf4ec;
+  --good-stroke: #4a8259;
+  --arrow: #56616b;
+  --kw: #8250a0;
+  --str: #0a6b46;
+  --cmt: #6b747c;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14181c;
+    --fg: #e4e9ee;
+    --muted: #9aa5b0;
+    --rule: #303840;
+    --code-bg: #1c2228;
+    --code-fg: #e4e9ee;
+    --accent: #6fb3ef;
+    --box-fill: #1e2a35;
+    --box-stroke: #4e7ca8;
+    --box-text: #e4e9ee;
+    --bad-fill: #351f1e;
+    --bad-stroke: #c47a73;
+    --good-fill: #1c2d22;
+    --good-stroke: #6fa47c;
+    --arrow: #8b96a1;
+    --kw: #c99ae0;
+    --str: #7fcaa6;
+    --cmt: #8c959d;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0 auto;
+  max-width: 54rem;
+  padding: 2rem 1.25rem 5rem;
+  background: var(--bg);
+  color: var(--fg);
+  font-family: -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 16px;
+  line-height: 1.62;
+}
+h1 { font-size: 1.85rem; line-height: 1.25; margin: 0 0 0.4rem; }
+h2 { font-size: 1.3rem; margin: 2.6rem 0 0.6rem; padding-top: 0.6rem; border-top: 1px solid var(--rule); }
+h3 { font-size: 1.05rem; margin: 1.7rem 0 0.4rem; }
+p, li { margin: 0.5rem 0; }
+a { color: var(--accent); }
+code {
+  font-family: ui-monospace, "SF Mono", Consolas, "Liberation Mono", monospace;
+  font-size: 0.875em;
+  background: var(--code-bg);
+  padding: 0.1em 0.33em;
+  border-radius: 3px;
+}
+pre {
+  background: var(--code-bg);
+  color: var(--code-fg);
+  border: 1px solid var(--rule);
+  border-radius: 5px;
+  padding: 0.85rem 1rem;
+  overflow-x: auto;
+  line-height: 1.5;
+}
+pre code { background: none; padding: 0; font-size: 0.84rem; }
+.kw { color: var(--kw); }
+.str { color: var(--str); }
+.cmt { color: var(--cmt); font-style: italic; }
+table { border-collapse: collapse; width: 100%; margin: 1rem 0; font-size: 0.93rem; }
+th, td { border: 1px solid var(--rule); padding: 0.45rem 0.6rem; text-align: left; vertical-align: top; }
+th { background: var(--code-bg); font-weight: 600; }
+figure { margin: 1.5rem 0; }
+figcaption { color: var(--muted); font-size: 0.9rem; margin-top: 0.5rem; }
+svg { width: 100%; height: auto; display: block; }
+svg .box { fill: var(--box-fill); stroke: var(--box-stroke); stroke-width: 1.4; }
+svg .bad { fill: var(--bad-fill); stroke: var(--bad-stroke); stroke-width: 1.4; }
+svg .good { fill: var(--good-fill); stroke: var(--good-stroke); stroke-width: 1.4; }
+svg .hdr { fill: none; stroke: var(--box-stroke); stroke-width: 1.4; stroke-dasharray: 5 3; }
+svg text { fill: var(--box-text); font-family: ui-monospace, Consolas, monospace; font-size: 13px; }
+svg text.label { font-family: -apple-system, "Segoe UI", Arial, sans-serif; font-size: 14px; font-weight: 600; }
+svg .edge { fill: none; stroke: var(--arrow); stroke-width: 1.5; }
+nav.toc { background: var(--code-bg); border: 1px solid var(--rule); border-radius: 5px; padding: 0.8rem 1rem; }
+nav.toc ol { margin: 0.2rem 0 0; padding-left: 1.3rem; }
+nav.toc li { margin: 0.15rem 0; }
+.lead { color: var(--muted); margin-top: 0; }
+</style>
+</head>
+<body>
+
+<h1>Issue 59547: register the weightless RMSNorm weight as a buffer</h1>
+<p class="lead">Branch <code>fix/issue-59547-rmsnorm-weight-buffer</code> &mdash; a fix in
+<code>python/sglang/srt/layers/layernorm.py</code>.</p>
+
+<nav class="toc" aria-label="Table of contents">
+<strong>On this page</strong>
+<ol>
+  <li><a href="#summary">Summary</a></li>
+  <li><a href="#background">Background</a></li>
+  <li><a href="#root-cause">Root cause and motivation</a></li>
+  <li><a href="#before">Code walkthrough &mdash; before</a></li>
+  <li><a href="#after">Code walkthrough &mdash; after</a></li>
+  <li><a href="#flowcharts">Flowcharts</a></li>
+  <li><a href="#contract">Behavioural contract</a></li>
+  <li><a href="#testing">Testing and verification</a></li>
+  <li><a href="#risk">Risk, blast radius and rollback</a></li>
+  <li><a href="#references">References</a></li>
+</ol>
+</nav>
+
+<h2 id="summary">Summary</h2>
+<p>An <code>RMSNorm</code> built with <code>has_weight=False</code> stored its all-ones
+scale in a plain Python attribute instead of PyTorch's tensor registries, so
+<code>nn.Module.to()</code> never moved or cast it. The weight stayed on whatever device
+and in whatever dtype it was constructed with, and a later
+<code>.to(device=..., dtype=...)</code> on the model left it behind. This branch registers
+it with <code>register_buffer(..., persistent=False)</code>, the pattern
+<code>Gemma4RMSNorm</code> already uses in the same file, so the weight follows the module
+like every other tensor the module owns while staying out of
+<code>state_dict()</code>.</p>
+
+<table>
+<tr><th>Field</th><th>Value</th></tr>
+<tr><td>Issue</td><td>sgl-project/sglang#59547</td></tr>
+<tr><td>Upstream link</td><td><a href="https://github.com/sgl-project/sglang/issues/59547">https://github.com/sgl-project/sglang/issues/59547</a></td></tr>
+<tr><td>Branch</td><td><code>fix/issue-59547-rmsnorm-weight-buffer</code></td></tr>
+<tr><td>Type</td><td>Fix</td></tr>
+<tr><td>Affected modules</td><td><code>python/sglang/srt/layers/layernorm.py</code> (<code>RMSNorm</code>), and the models that construct it with <code>has_weight=False</code>: <code>llama4.py</code>, <code>hrm_text.py</code>, <code>muse_glimmer.py</code></td></tr>
+</table>
+
+<p>Line numbers on this page refer to this branch unless marked &ldquo;on main&rdquo;.</p>
+
+<h2 id="background">Background</h2>
+
+<h3>What RMSNorm does and what has_weight=False means</h3>
+<p><code>RMSNorm</code> normalizes each token vector by its root-mean-square and then
+multiplies by a learned per-channel scale:</p>
+<pre><code>y = x / sqrt(mean(x^2) + eps) * weight</code></pre>
+<p>Some checkpoints have no learned scale at all. Llama 4's QK norm, HRM's text stack,
+and MuseGlimmer's embedding and perception norms all normalize without an affine term,
+which is the same as multiplying by a vector of ones. SGLang models that case with the
+<code>has_weight=False</code> constructor flag, which builds a constant all-ones
+<code>weight</code> so every forward path can keep multiplying unconditionally rather than
+branching on &ldquo;is there a weight&rdquo;. The constant costs one extra multiply per
+element and keeps <code>forward_cuda</code>, <code>forward_native</code>,
+<code>forward_aiter</code>, <code>forward_npu</code>, <code>forward_cpu</code>, and the
+fused kernels on a single code path.</p>
+
+<h3>How nn.Module tracks its tensors</h3>
+<p>A <code>torch.nn.Module</code> keeps tensors in exactly three places:</p>
+<ul>
+<li><code>_parameters</code> &mdash; trainable or checkpoint-loaded tensors, added by
+assigning an <code>nn.Parameter</code> or by calling <code>register_parameter()</code>.</li>
+<li><code>_buffers</code> &mdash; tensors the module owns but does not train, added by
+<code>register_buffer()</code>. A buffer is <em>persistent</em> by default, meaning it
+appears in <code>state_dict()</code>; <code>persistent=False</code> keeps it out.</li>
+<li>Everything else lands in the plain instance <code>__dict__</code> and is, as far as
+PyTorch is concerned, not module state at all.</li>
+</ul>
+<p><code>Module.to()</code>, <code>.cuda()</code>, <code>.half()</code>, and
+<code>.float()</code> are all thin wrappers around <code>Module._apply()</code>, and
+<code>_apply()</code> walks <code>_parameters</code> and <code>_buffers</code> only. A
+tensor in the plain <code>__dict__</code> is invisible to it. The same is true of
+<code>state_dict()</code>, <code>named_parameters()</code>, <code>named_buffers()</code>,
+<code>to_empty()</code>, and every SGLang path built on top of them.</p>
+
+<h3>Why the default serving path still worked</h3>
+<p><code>DefaultModelLoader</code> builds the model inside
+<code>with set_default_torch_dtype(model_config.dtype): with target_device:</code>
+(<code>python/sglang/srt/model_loader/loader.py:992-993</code>). Under those two context
+managers a bare <code>torch.ones(hidden_size)</code> is <em>already</em> allocated on the
+target device in the model dtype, so the unregistered attribute happens to come out right
+and the bug stays latent. It surfaces as soon as a module is built outside that pairing
+and moved afterwards &mdash; a submodule constructed on CPU and then pushed to the
+accelerator, a <code>model.to(dtype)</code> applied after construction, or a test or
+benchmark harness that builds the layer directly. The fix removes the dependence on that
+construction-context accident.</p>
+
+<h2 id="root-cause">Root cause and motivation</h2>
+<p>The upstream issue points at
+<code>python/sglang/srt/layers/layernorm.py:475-478</code>:</p>
+<blockquote>
+<p>In the <code>else</code> branch <code>self.weight</code> is a plain Python attribute
+holding a CPU tensor, not a registered buffer.
+<code>nn.Module.to(device=..., dtype=...)</code> therefore never moves or casts it, so it
+stays on CPU in its construction dtype and both <code>forward_cuda()</code> and
+<code>forward_native()</code> crash on CUDA inputs.</p>
+</blockquote>
+<p>Both failure modes are device/dtype mismatches between the activation and the
+weight:</p>
+<ul>
+<li><code>forward_cuda</code> passes <code>self.weight.data</code> straight into
+<code>rmsnorm()</code> / <code>fused_add_rmsnorm()</code>, which require the weight to live
+on the same device as the activation.</li>
+<li><code>forward_native</code> evaluates <code>x * self.weight</code>
+(<code>python/sglang/srt/layers/layernorm.py:1006-1009</code>), which raises
+&ldquo;Expected all tensors to be on the same device&rdquo; for a CPU weight and a CUDA
+activation.</li>
+</ul>
+<p>The same file already does this correctly for the no-scale case:
+<code>Gemma4RMSNorm</code> calls
+<code>register_buffer("weight", torch.ones(dim), persistent=False)</code>
+(<code>python/sglang/srt/layers/layernorm.py:1704</code>; <code>:1698</code> on main), and
+<code>Gemma3nRMSNorm</code> replaces its parameter with the identical non-persistent buffer
+when <code>with_scale=False</code>
+(<code>python/sglang/srt/models/gemma3n_causal.py:46-53</code>).
+<code>GemmaRMSNorm</code> uses the same call for its pre-folded <code>gemma_weight</code>
+(<code>python/sglang/srt/layers/layernorm.py:1301-1303</code>). The fix is to match that
+established in-file pattern rather than introduce a new one.</p>
+
+<h2 id="before">Code walkthrough &mdash; before</h2>
+<p><code>python/sglang/srt/layers/layernorm.py:475-478</code> (on main):</p>
+<pre><code><span class="kw">if</span> self.has_weight:
+    self.weight = nn.Parameter(torch.ones(hidden_size, dtype=weight_dtype))
+<span class="kw">else</span>:
+    self.weight = torch.ones(hidden_size, dtype=weight_dtype)</code></pre>
+<p>Line 476 is correct: assigning an <code>nn.Parameter</code> makes
+<code>nn.Module.__setattr__</code> route it into <code>_parameters</code>, so the checkpoint
+loader finds it through <code>named_parameters()</code> and <code>_apply()</code> moves
+it.</p>
+<p>Line 478 is the bug. <code>torch.ones(...)</code> is an ordinary tensor, so
+<code>nn.Module.__setattr__</code> falls through to <code>object.__setattr__</code> and the
+tensor lands in the instance <code>__dict__</code>. It is readable as
+<code>self.weight</code> and usable in a forward pass, but it is not module state: no
+registry references it, so nothing that walks the registries can see it.</p>
+<p>The already-correct precedent in the same file,
+<code>python/sglang/srt/layers/layernorm.py:1695-1698</code> (on main;
+<code>1701-1704</code> on this branch):</p>
+<pre><code><span class="kw">if</span> self.with_scale:
+    self.weight = nn.Parameter(torch.ones(dim))
+<span class="kw">else</span>:
+    self.register_buffer(<span class="str">"weight"</span>, torch.ones(dim), persistent=<span class="kw">False</span>)</code></pre>
+
+<h2 id="after">Code walkthrough &mdash; after</h2>
+<p><code>python/sglang/srt/layers/layernorm.py:475-484</code>:</p>
+<pre><code><span class="kw">if</span> self.has_weight:
+    self.weight = nn.Parameter(torch.ones(hidden_size, dtype=weight_dtype))
+<span class="kw">else</span>:
+    <span class="cmt"># A buffer, not a plain attribute, so module .to() moves and casts it;</span>
+    <span class="cmt"># non-persistent because no checkpoint carries this all-ones weight.</span>
+    self.register_buffer(
+        <span class="str">"weight"</span>,
+        torch.ones(hidden_size, dtype=weight_dtype),
+        persistent=<span class="kw">False</span>,
+    )</code></pre>
+
+<p>Three decisions are worth stating, because each of the alternatives is wrong in a way
+that is not obvious from the call site.</p>
+
+<p><strong>A buffer, not a parameter.</strong> Promoting the constant to
+<code>nn.Parameter</code> would also fix <code>.to()</code>, but it would then appear in
+<code>named_parameters()</code>, and SGLang's capture-sentinel gate requires that
+<em>every</em> floating-point parameter is rewritten by <code>model.load_weights()</code>:
+<code>ModelStorageManifest.unchanged_parameter_names()</code>
+(<code>python/sglang/srt/model_executor/model_runner_components/startup_weight_load.py:200-231</code>)
+fails startup for &ldquo;a model that keeps an <code>__init__</code>-computed floating-point
+parameter with no checkpoint entry&rdquo;. An all-ones scale that no checkpoint carries is
+precisely that, so a parameter would trade a device bug for a startup failure. The same
+function skips any manifest entry whose name does not start with <code>parameter:</code>,
+which is why a buffer passes it.</p>
+
+<p><strong><code>persistent=False</code>, not the default.</strong> A persistent buffer is
+included in <code>state_dict()</code>. That would add a <code>...weight</code> key to every
+affected model's state dict, which in turn changes the presharded-weight-cache structural
+signature (<code>python/sglang/srt/model_loader/loader.py:2198-2208</code> hashes
+<code>meta_model.state_dict()</code>) and would show up as an unexpected or missing key
+anywhere a strict <code>load_state_dict</code> runs. <code>persistent=False</code> keeps
+<code>state_dict()</code> byte-identical to before the change while still registering the
+tensor for <code>_apply()</code>.</p>
+
+<p><strong>Keep <code>weight_dtype</code> on the tensor, not on the call.</strong>
+<code>register_buffer</code> has no dtype argument; the dtype belongs to the tensor passed
+in. Passing <code>weight_dtype=None</code> through to <code>torch.ones</code> keeps the
+previous behaviour of falling back to <code>torch.get_default_dtype()</code>, which is what
+<code>set_default_torch_dtype</code> sets during model construction.</p>
+
+<h2 id="flowcharts">Flowcharts</h2>
+
+<figure>
+<svg viewBox="0 0 820 540" role="img" aria-labelledby="fig1-title fig1-desc">
+  <title id="fig1-title">Construction and the .to() path for RMSNorm.weight</title>
+  <desc id="fig1-desc">The RMSNorm constructor files its weight either in the parameter
+  registry or, when has_weight is false, in the non-persistent buffer registry. A later
+  model.to call reaches nn.Module._apply, which walks both registries, so the weight ends
+  up on the target device in the target dtype before any forward method reads it.</desc>
+  <defs>
+    <marker id="ah1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--arrow)"/>
+    </marker>
+  </defs>
+
+  <rect class="box" x="110" y="16" width="600" height="44" rx="5"/>
+  <text x="410" y="43" text-anchor="middle">RMSNorm.__init__(hidden_size, has_weight, weight_dtype)</text>
+
+  <rect class="box" x="30" y="100" width="360" height="64" rx="5"/>
+  <text x="210" y="124" text-anchor="middle">has_weight=True</text>
+  <text x="210" y="146" text-anchor="middle">nn.Parameter -&gt; _parameters</text>
+
+  <rect class="box" x="430" y="100" width="360" height="64" rx="5"/>
+  <text x="610" y="124" text-anchor="middle">has_weight=False (this change)</text>
+  <text x="610" y="146" text-anchor="middle">register_buffer -&gt; _buffers</text>
+
+  <rect class="box" x="210" y="212" width="400" height="44" rx="5"/>
+  <text x="410" y="239" text-anchor="middle">model.to(device=..., dtype=...)</text>
+
+  <rect class="box" x="160" y="296" width="500" height="44" rx="5"/>
+  <text x="410" y="323" text-anchor="middle">nn.Module._apply walks _parameters and _buffers</text>
+
+  <rect class="box" x="160" y="380" width="500" height="44" rx="5"/>
+  <text x="410" y="407" text-anchor="middle">self.weight on the target device, in the target dtype</text>
+
+  <rect class="good" x="130" y="464" width="560" height="44" rx="5"/>
+  <text x="410" y="491" text-anchor="middle">forward_cuda / forward_native read self.weight.data</text>
+
+  <path class="edge" d="M 410 60 L 410 80"/>
+  <path class="edge" d="M 410 80 L 210 80 L 210 96" marker-end="url(#ah1)"/>
+  <path class="edge" d="M 410 80 L 610 80 L 610 96" marker-end="url(#ah1)"/>
+  <path class="edge" d="M 210 164 L 210 192 L 410 192"/>
+  <path class="edge" d="M 610 164 L 610 192 L 410 192"/>
+  <path class="edge" d="M 410 192 L 410 208" marker-end="url(#ah1)"/>
+  <path class="edge" d="M 410 256 L 410 292" marker-end="url(#ah1)"/>
+  <path class="edge" d="M 410 340 L 410 376" marker-end="url(#ah1)"/>
+  <path class="edge" d="M 410 424 L 410 460" marker-end="url(#ah1)"/>
+</svg>
+<figcaption><strong>Figure 1.</strong> Construction and the <code>.to()</code> path for
+<code>RMSNorm.weight</code>.</figcaption>
+</figure>
+
+<p><strong>Reading it.</strong> The constructor picks one of two registration mechanisms,
+and that choice is the only difference between the two branches. Both now terminate in a
+registry, so the single <code>.to()</code> call downstream reaches either one.
+<code>_apply()</code> is the join point: it is the only thing that rewrites tensor residency
+on a module, and it reads nothing but the two registries. Everything after the join &mdash;
+kernel dispatch, dtype gates such as <code>x.dtype == self.weight.dtype</code>, and the
+fused QK-norm eligibility check &mdash; operates on an already-correct tensor.</p>
+
+<figure>
+<svg viewBox="0 0 820 520" role="img" aria-labelledby="fig2-title fig2-desc">
+  <title id="fig2-title">Before versus after: plain attribute compared with a non-persistent buffer</title>
+  <desc id="fig2-desc">Two parallel columns. On the left the weight is assigned as a plain
+  tensor, lands in the instance dictionary, is skipped by nn.Module._apply, and ends up on
+  CPU while the activation is on the accelerator, so the forward pass raises. On the right
+  the weight is registered as a non-persistent buffer, is converted by nn.Module._apply,
+  matches the activation, and the forward pass runs with state_dict unchanged.</desc>
+  <defs>
+    <marker id="ah2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="var(--arrow)"/>
+    </marker>
+  </defs>
+
+  <rect class="hdr" x="14" y="10" width="382" height="34" rx="5"/>
+  <text class="label" x="205" y="33" text-anchor="middle">Before: plain attribute</text>
+  <rect class="hdr" x="424" y="10" width="382" height="34" rx="5"/>
+  <text class="label" x="615" y="33" text-anchor="middle">After: non-persistent buffer</text>
+
+  <rect class="box" x="14" y="66" width="382" height="40" rx="5"/>
+  <text x="205" y="91" text-anchor="middle">self.weight = torch.ones(hidden_size)</text>
+  <rect class="box" x="424" y="66" width="382" height="40" rx="5"/>
+  <text x="615" y="91" text-anchor="middle">register_buffer("weight", ones, persistent=False)</text>
+
+  <rect class="box" x="14" y="142" width="382" height="40" rx="5"/>
+  <text x="205" y="167" text-anchor="middle">instance __dict__, no registry entry</text>
+  <rect class="box" x="424" y="142" width="382" height="40" rx="5"/>
+  <text x="615" y="167" text-anchor="middle">_buffers + _non_persistent_buffers_set</text>
+
+  <rect class="bad" x="14" y="218" width="382" height="40" rx="5"/>
+  <text x="205" y="243" text-anchor="middle">nn.Module._apply skips it</text>
+  <rect class="good" x="424" y="218" width="382" height="40" rx="5"/>
+  <text x="615" y="243" text-anchor="middle">nn.Module._apply converts it</text>
+
+  <rect class="box" x="14" y="294" width="382" height="58" rx="5"/>
+  <text x="205" y="318" text-anchor="middle">weight: CPU, construction dtype</text>
+  <text x="205" y="340" text-anchor="middle">activation: accelerator, model dtype</text>
+  <rect class="box" x="424" y="294" width="382" height="58" rx="5"/>
+  <text x="615" y="318" text-anchor="middle">weight: accelerator, model dtype</text>
+  <text x="615" y="340" text-anchor="middle">activation: accelerator, model dtype</text>
+
+  <rect class="bad" x="14" y="388" width="382" height="58" rx="5"/>
+  <text x="205" y="412" text-anchor="middle">forward raises on the</text>
+  <text x="205" y="434" text-anchor="middle">device / dtype mismatch</text>
+  <rect class="good" x="424" y="388" width="382" height="58" rx="5"/>
+  <text x="615" y="412" text-anchor="middle">forward runs;</text>
+  <text x="615" y="434" text-anchor="middle">state_dict() unchanged</text>
+
+  <path class="edge" d="M 205 106 L 205 138" marker-end="url(#ah2)"/>
+  <path class="edge" d="M 205 182 L 205 214" marker-end="url(#ah2)"/>
+  <path class="edge" d="M 205 258 L 205 290" marker-end="url(#ah2)"/>
+  <path class="edge" d="M 205 352 L 205 384" marker-end="url(#ah2)"/>
+  <path class="edge" d="M 615 106 L 615 138" marker-end="url(#ah2)"/>
+  <path class="edge" d="M 615 182 L 615 214" marker-end="url(#ah2)"/>
+  <path class="edge" d="M 615 258 L 615 290" marker-end="url(#ah2)"/>
+  <path class="edge" d="M 615 352 L 615 384" marker-end="url(#ah2)"/>
+</svg>
+<figcaption><strong>Figure 2.</strong> Before versus after, one row per step. The columns
+differ only in the first row; every later row follows from it.</figcaption>
+</figure>
+
+<p><strong>Reading it.</strong> The two columns differ only in the first step; everything
+after it follows from where the tensor was filed. The left column's third row is the bug:
+<code>_apply()</code> has nothing to iterate, so the weight keeps its construction residency
+no matter how many times the model is moved. The right column reaches the same
+<code>_apply()</code> with the tensor registered, so the move lands. Note what is
+<em>identical</em> in both columns and therefore absent from the diagram:
+<code>state_dict()</code>, <code>named_parameters()</code>, and every checkpoint key.
+<code>persistent=False</code> is what keeps that part of the picture unchanged.</p>
+
+<h2 id="contract">Behavioural contract</h2>
+<p>After this change, callers may rely on:</p>
+<ul>
+<li>A <code>has_weight=False</code> <code>RMSNorm</code>'s <code>weight</code> tracks
+<code>nn.Module.to()</code>, <code>.cuda()</code>, <code>.half()</code>,
+<code>.float()</code>, and anything else built on <code>Module._apply()</code>, exactly as a
+<code>has_weight=True</code> weight does.</li>
+<li><code>weight</code> appears in <code>named_buffers()</code> and in
+<code>module._buffers</code>, and is a member of
+<code>module._non_persistent_buffers_set</code>.</li>
+<li><code>weight</code> does <strong>not</strong> appear in <code>state_dict()</code> or
+<code>named_parameters()</code>. Checkpoint key sets, strict <code>load_state_dict</code>
+results, and the presharded structural signature are unchanged.</li>
+<li>Assigning a plain tensor over <code>self.weight</code> on such an instance keeps it a
+non-persistent buffer (PyTorch's <code>__setattr__</code> writes through to
+<code>_buffers</code>); assigning an <code>nn.Parameter</code> replaces the buffer with a
+parameter.</li>
+</ul>
+<p>Intentionally unchanged:</p>
+<ul>
+<li><code>self.has_weight</code> remains the attribute every consumer branches on. Nothing
+reads the Python type of <code>self.weight</code> to decide whether a scale exists &mdash;
+<code>python/sglang/srt/layers/qk_norm.py:172-179</code> and
+<code>python/sglang/srt/layers/layer_boundary/fusions/norm.py:12-18</code> both gate on
+<code>has_weight</code>, and both keep declining the fused path for a weightless norm.</li>
+<li>The <code>has_weight=True</code> branch, its <code>nn.Parameter</code>, and every
+weight-loading path that reaches it.</li>
+<li>The numerical result of every forward method. The weight's value is still all-ones;
+only where PyTorch files the tensor changed.</li>
+<li><code>MuseSpark1xRMSNorm</code>
+(<code>python/sglang/srt/layers/muse_spark/muse_spark_layers.py:68-85</code>), which has its
+own <code>has_weight</code> flag and sets <code>self.weight = None</code> when it is false.
+It is a separate <code>nn.Module</code>, not an <code>RMSNorm</code> subclass, and needs no
+fix.</li>
+</ul>
+
+<h2 id="testing">Testing and verification</h2>
+
+<h3>What was run</h3>
+<ul>
+<li><code>/workshop/tools/run-precommit.sh</code> over both changed files: every hook
+passed, none rewrote a file.</li>
+<li><code>python3.13 -m compileall -q</code> over both changed files: clean.</li>
+<li>The repo's own CI-registration parser,
+<code>sglang.test.ci.ci_register.ut_parse_one_file</code>, loaded directly from its file (it
+imports only the standard library) and run against the new test. It reports
+<code>has_main_entry: True</code> and
+<code>backend=HWBackend.CPU, suite=base-a-test-cpu, est_time=2.0</code>, and
+<code>base-a-test-cpu</code> is listed in <code>test/run_suite.py:37</code>.</li>
+<li>A standalone PyTorch 2.4.1 script that reproduces the two constructor branches as bare
+<code>nn.Module</code> subclasses, without importing sglang. It confirms the behaviour the
+fix depends on and the blast radius it must not disturb:
+<pre><code>before: dtype after .to(bfloat16) = torch.float32
+before: named_buffers            = []
+before: device after .to(device='meta') = cpu
+after:  dtype after .to(bfloat16) = torch.bfloat16
+after:  named_buffers            = ['weight']
+after:  device after .to(device='meta') = meta
+after:  state_dict keys          = []
+after:  named_parameters         = []
+reassign plain tensor -&gt; still a buffer: True
+strict load of a pre-fix state_dict into the post-fix module: All keys matched</code></pre>
+<code>meta</code> stands in for an accelerator: it exercises the same
+<code>Module._apply()</code> path and is the only non-CPU device available here.</li>
+</ul>
+
+<h3>What was not run</h3>
+<ul>
+<li><strong>The new unit test has not been executed.</strong> This sandbox has no GPU and
+cannot install sglang, so <code>sglang.srt.layers.layernorm</code> cannot be imported at
+all. The test is written from static reading of the module and of the sibling CPU test
+<code>test/registered/unit/layers/test_layernorm_allreduce_fusion.py</code>, which imports
+the same module under the same <code>base-a-test-cpu</code> registration. A reviewer should
+run:
+<pre><code>python3 test/registered/unit/layers/test_layernorm_weight_buffer.py</code></pre>
+and confirm it fails on <code>python/sglang/srt/layers/layernorm.py</code> as it is on main
+(<code>test_weight_follows_module_to</code> should report <code>torch.float32</code>) and
+passes with this change.</li>
+<li>No forward pass, on any device. No <code>rmsnorm</code> /
+<code>fused_add_rmsnorm</code> kernel was invoked.</li>
+<li>No model was loaded and no server was launched, so the end-to-end behaviour of Llama 4
+QK norm, HRM text, and MuseGlimmer is unverified here. The accuracy-bearing check a reviewer
+with hardware should run is a short serve of one affected model, for example Llama 4 with QK
+norm enabled, against its cookbook deployment.</li>
+<li>No performance measurement. None is claimed; the change moves a tensor between PyTorch
+registries and does not touch any kernel.</li>
+</ul>
+
+<h2 id="risk">Risk, blast radius and rollback</h2>
+
+<h3>Who constructs a weightless RMSNorm</h3>
+<p>Confirmed against the tree (<code>has_weight=False</code> on
+<code>sglang.srt.layers.layernorm.RMSNorm</code>):</p>
+<table>
+<tr><th>File</th><th>Site</th><th>Norm</th></tr>
+<tr><td><code>python/sglang/srt/models/llama4.py</code></td><td>240-244</td><td>QK norm, <code>head_dim</code> wide</td></tr>
+<tr><td><code>python/sglang/srt/models/hrm_text.py</code></td><td>261-265</td><td><code>input_layernorm</code>, <code>post_attention_layernorm</code></td></tr>
+<tr><td><code>python/sglang/srt/models/hrm_text.py</code></td><td>316-318</td><td><code>final_norm</code></td></tr>
+<tr><td><code>python/sglang/srt/models/muse_glimmer.py</code></td><td>254-258</td><td>QK norm</td></tr>
+<tr><td><code>python/sglang/srt/models/muse_glimmer.py</code></td><td>387</td><td><code>embed_norm</code></td></tr>
+<tr><td><code>python/sglang/srt/models/muse_glimmer.py</code></td><td>995</td><td><code>perception_emb_norm</code></td></tr>
+</table>
+<p>The upstream issue also names <code>muse_spark.py</code>. That file's
+<code>has_weight=False</code> sites build <code>MuseSpark1xRMSNorm</code>, a separate
+<code>nn.Module</code> that sets <code>self.weight = None</code> rather than a ones tensor,
+so it never had this bug; the same applies to
+<code>muse_spark_omni.py:194-198</code> and <code>rocm_muse_spark/model.py</code>. No other
+construction site exists: every <code>has_weight=</code> use in the repository is a keyword
+argument.</p>
+
+<h3>What the registration change can disturb</h3>
+<ul>
+<li><strong><code>state_dict()</code> / checkpoint keys:</strong> unchanged, by
+<code>persistent=False</code>. Verified empirically in the standalone script above.</li>
+<li><strong><code>named_parameters()</code>:</strong> unchanged. A plain attribute was never
+in it and a non-persistent buffer is not either, so the
+<code>params_dict = dict(self.named_parameters())</code> loops in
+<code>hrm_text.py:466</code> and <code>muse_glimmer.py:895</code> see exactly what they saw
+before, as does the capture-sentinel gate.</li>
+<li><strong><code>named_buffers()</code>:</strong> this is the one registry that gains an
+entry. Two SGLang consumers walk it:
+  <ul>
+  <li><code>python/sglang/srt/model_loader/post_load.py:28-38</code> stages every registered
+  tensor to a processing device and restores it. It records the original slot for an existing
+  non-persistent buffer and restores to that slot's origin device, so the net effect is a
+  no-op for this tensor.</li>
+  <li><code>python/sglang/srt/model_executor/weight_checker.py:277-287</code> folds buffers
+  into its per-rank checksum. The new entry is a deterministic all-ones tensor, so it
+  contributes the same hash on every rank and the cross-rank comparison still agrees.
+  Absolute checksums recorded before this change will differ from checksums recorded after
+  it, which matters only if someone compares a stored value across the change.</li>
+  </ul>
+</li>
+<li><strong>Type-based branching:</strong> none exists. No code in the repository tests
+<code>isinstance(norm.weight, nn.Parameter)</code> or otherwise branches on the attribute's
+type; the two consumers that care read <code>has_weight</code> instead.</li>
+<li><strong>Subclasses that set <code>self.weight</code> themselves:</strong>
+<code>RMSNorm</code>'s subclasses are <code>Gemma3nRMSNorm</code>,
+<code>Glm4vRMSNorm</code> and its subclass <code>GlmOcrRMSNorm</code>, plus
+<code>MingRMSNorm</code> and <code>Qwen3_5RMSNormGated</code> under
+<code>multimodal_gen</code>. Only <code>Gemma3nRMSNorm</code> touches
+<code>self.weight</code>, and it does so on the <code>has_weight=True</code> path
+(<code>super().__init__(dim, eps=eps)</code> leaves the default), so it deletes a parameter
+and registers a buffer exactly as before. No subclass reaches the
+<code>has_weight=False</code> branch, so no double registration is possible. For
+completeness, the standalone script also checks that <code>del</code> followed by
+<code>register_buffer</code> on an already-buffered slot works.</li>
+</ul>
+
+<h3>Residual risk</h3>
+<p><code>LayeredModelLoader</code> builds the model under
+<code>with torch.device("meta")</code> and materializes it with
+<code>module.to_empty(device=target_device, recurse=False)</code>
+(<code>python/sglang/srt/model_loader/loader.py:1300-1340</code>).
+<code>to_empty()</code> allocates <em>uninitialized</em> storage for registered tensors, so a
+weightless norm under that loader would get garbage instead of ones, where before the change
+it would have stayed a meta tensor and failed loudly. This is not reachable today: that
+loader requires a <code>load_weights_to_module</code> method, and the only model that
+implements one is <code>python/sglang/srt/models/torch_native_llama.py:424</code>, which
+never uses <code>has_weight=False</code>. It becomes reachable if a weightless-norm model
+ever gains layered loading, and it is the one scenario in which this change converts a loud
+failure into a silent one.</p>
+
+<h3>Rollback</h3>
+<p>Revert the single hunk in <code>python/sglang/srt/layers/layernorm.py</code> and delete
+<code>test/registered/unit/layers/test_layernorm_weight_buffer.py</code>. There is no
+migration, no persisted state, and no flag to unset.</p>
+
+<h2 id="references">References</h2>
+<ul>
+<li>Upstream issue:
+<a href="https://github.com/sgl-project/sglang/issues/59547">sgl-project/sglang#59547</a></li>
+<li>Changed: <code>python/sglang/srt/layers/layernorm.py:475-484</code></li>
+<li>Added: <code>test/registered/unit/layers/test_layernorm_weight_buffer.py</code></li>
+<li>In-file precedent: <code>python/sglang/srt/layers/layernorm.py:1701-1704</code>
+(<code>Gemma4RMSNorm</code>), <code>:1301-1303</code>
+(<code>GemmaRMSNorm.gemma_weight</code>)</li>
+<li>Related precedent: <code>python/sglang/srt/models/gemma3n_causal.py:46-53</code></li>
+<li>Construction sites: <code>python/sglang/srt/models/llama4.py:240-244</code>,
+<code>python/sglang/srt/models/hrm_text.py:261-265</code>,
+<code>python/sglang/srt/models/hrm_text.py:316-318</code>,
+<code>python/sglang/srt/models/muse_glimmer.py:254-258</code>,
+<code>python/sglang/srt/models/muse_glimmer.py:387</code>,
+<code>python/sglang/srt/models/muse_glimmer.py:995</code></li>
+<li>Consumers checked: <code>python/sglang/srt/layers/qk_norm.py:172-179</code>,
+<code>python/sglang/srt/layers/layer_boundary/fusions/norm.py:12-18</code>,
+<code>python/sglang/srt/model_loader/post_load.py:28-38</code>,
+<code>python/sglang/srt/model_executor/weight_checker.py:277-287</code>,
+<code>python/sglang/srt/model_executor/model_runner_components/startup_weight_load.py:200-231</code>,
+<code>python/sglang/srt/model_loader/loader.py:2198-2208</code></li>
+<li>Sibling CPU test used as the placement and registration model:
+<code>test/registered/unit/layers/test_layernorm_allreduce_fusion.py</code></li>
+<li>Repo rules and skills followed: <code>.claude/rules/comment-style.md</code>,
+<code>.claude/rules/general-code-style.md</code>,
+<code>.claude/rules/unit-test-admission.md</code>,
+<code>.claude/skills/write-sglang-test/SKILL.md</code>,
+<code>test/registered/unit/README.md</code></li>
+</ul>
+
+</body>
+</html>

@@ -475,7 +475,13 @@ class RMSNorm(BaseFusedOp):
         if self.has_weight:
             self.weight = nn.Parameter(torch.ones(hidden_size, dtype=weight_dtype))
         else:
-            self.weight = torch.ones(hidden_size, dtype=weight_dtype)
+            # A buffer, not a plain attribute, so module .to() moves and casts it;
+            # non-persistent because no checkpoint carries this all-ones weight.
+            self.register_buffer(
+                "weight",
+                torch.ones(hidden_size, dtype=weight_dtype),
+                persistent=False,
+            )
         self.variance_epsilon = eps
         self.hidden_size = hidden_size
         self.variance_size_override = (
