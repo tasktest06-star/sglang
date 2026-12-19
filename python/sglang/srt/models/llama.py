@@ -71,6 +71,10 @@ from sglang.srt.model_loader.weight_utils import (
     kv_cache_scales_loader,
     maybe_remap_kv_scale_name,
 )
+from sglang.srt.models.utils import (
+    get_attention_sliding_window_size,
+    layer_sliding_window_size,
+)
 from sglang.srt.platforms import current_platform
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu, is_xpu
@@ -182,6 +186,7 @@ class LlamaAttention(nn.Module):
         prefix: str = "",
         bias: bool = False,
         reduce_results: bool = True,
+        sliding_window_size: int = -1,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -244,6 +249,7 @@ class LlamaAttention(nn.Module):
             self.scaling,
             num_kv_heads=self.num_kv_heads,
             layer_id=layer_id,
+            sliding_window_size=sliding_window_size,
             quant_config=quant_config,
             prefix=add_prefix("attn", prefix),
         )
@@ -916,12 +922,48 @@ class LlamaForCausalLM(nn.Module):
         self.model.layers_to_capture = [val + 1 for val in layer_ids]
 
 
+class Phi3Attention(LlamaAttention):
+    """Attention of a Phi-3 layer, which attends over `config.sliding_window`.
+
+    The plain Llama layer stays unwindowed: a Llama config that states a window
+    either states it per layer, or states one the architecture ignores."""
+
+    def __init__(self, config: LlamaConfig, layer_id: int = 0, **kwargs) -> None:
+        super().__init__(
+            config=config,
+            layer_id=layer_id,
+            sliding_window_size=layer_sliding_window_size(config, layer_id),
+            **kwargs,
+        )
+
+
+class Phi3DecoderLayer(LlamaDecoderLayer):
+    attention_cls = Phi3Attention
+
+
+class Phi3Model(LlamaModel):
+    decoder_layer_cls = Phi3DecoderLayer
+
+
 class Phi3ForCausalLM(LlamaForCausalLM):
     # The checkpoint stores qkv_proj and gate_up_proj already fused.
     packed_modules_mapping = {
         "qkv_proj": ["qkv_proj"],
         "gate_up_proj": ["gate_up_proj"],
     }
+
+    def _init_model(
+        self,
+        config: LlamaConfig,
+        quant_config: Optional[QuantizationConfig] = None,
+        prefix: str = "",
+    ):
+        return Phi3Model(config, quant_config=quant_config, prefix=prefix)
+
+    def get_attention_sliding_window_size(self) -> Optional[int]:
+        # The runner reads this for the window its attention backend rails on;
+        # it must answer what Phi3Attention gave its windowed layers.
+        return get_attention_sliding_window_size(self.config)
 
 
 class InternLM3ForCausalLM(LlamaForCausalLM):

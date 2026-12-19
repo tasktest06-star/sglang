@@ -48,6 +48,10 @@ from sglang.srt.layers.vocab_parallel_embedding import (
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
+from sglang.srt.models.utils import (
+    get_attention_sliding_window_size,
+    layer_sliding_window_size,
+)
 from sglang.srt.runtime_context import get_parallel
 
 
@@ -114,6 +118,7 @@ class Starcoder2Attention(nn.Module):
             self.scaling,
             num_kv_heads=self.num_kv_heads,
             layer_id=layer_id,
+            sliding_window_size=layer_sliding_window_size(config, layer_id),
             quant_config=quant_config,
             prefix=f"{prefix}.attn",
         )
@@ -298,6 +303,11 @@ class Starcoder2ForCausalLM(nn.Module):
                 prefix=f"{prefix}.lm_head",
             )
         self.logits_processor = LogitsProcessor(config=config)
+
+    def get_attention_sliding_window_size(self) -> Optional[int]:
+        # The runner reads this for the window its attention backend rails on;
+        # it must answer what Starcoder2Attention gave its windowed layers.
+        return get_attention_sliding_window_size(self.config)
 
     def forward(
         self,
