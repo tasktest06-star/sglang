@@ -1,0 +1,554 @@
+<html xmlns:o="urn:schemas-microsoft-com:office:office"
+      xmlns:w="urn:schemas-microsoft-com:office:word"
+      xmlns="http://www.w3.org/TR/REC-html40">
+<head>
+<meta charset="utf-8">
+<meta name="ProgId" content="Word.Document">
+<meta name="Generator" content="Microsoft Word">
+<!--[if gte mso 9]><xml><w:WordDocument><w:View>Print</w:View></w:WordDocument></xml><![endif]-->
+<style>@page WordSection1 { size: 21cm 29.7cm; margin: 2cm; }
+ div.WordSection1 { page: WordSection1; }
+ body { font-family: Calibri, sans-serif; font-size: 11pt; }
+ pre { font-family: Consolas, monospace; font-size: 9pt; background: #f5f5f5;
+       border: 1pt solid #ddd; padding: 6pt; }</style>
+</head>
+<body><div class="WordSection1">
+
+<h1>OLMo-2 and Exaone4 pick fa3 on Ampere/Ada with an FP8 KV cache</h1>
+<p><i>Doc section for upstream issue sgl-project/sglang#59545.</i></p>
+
+<h2>1. Summary</h2>
+<p>
+Upstream issue sgl-project/sglang#59545 reports that serving OLMo-2 with
+<b>--kv-cache-dtype fp8_e4m3</b> and no explicit <b>--attention-backend</b>
+crashes on the first generation and takes the scheduler down with SIGQUIT. The
+per-model override for OLMo-2 (and the identical one for Exaone4) selected
+<b>fa3</b> for every CUDA device with <b>80 &lt;= device_sm &lt; 100</b> without
+looking at the KV cache dtype, and FlashAttention below SM90 reads fp16/bf16
+pages only. This branch makes both ladders consult the resolved KV cache dtype
+and fall through to <b>triton</b>, the same backend the generic fa3 + FP8
+fallback already picks.
+</p>
+
+<table border=1 cellspacing=0 cellpadding=4>
+<tr><td><b>Field</b></td><td><b>Value</b></td></tr>
+<tr><td>Issue</td><td>sgl-project/sglang#59545</td></tr>
+<tr><td>Upstream link</td><td>https://github.com/sgl-project/sglang/issues/59545</td></tr>
+<tr><td>Branch</td><td>issue-59545-fa3-fp8-kv-override</td></tr>
+<tr><td>Type</td><td>Fix</td></tr>
+<tr><td>Affected modules</td><td>
+python/sglang/srt/arg_groups/model_override_base.py<br>
+python/sglang/srt/arg_groups/model_overrides/olmo2.py<br>
+python/sglang/srt/arg_groups/model_overrides/exaone.py
+</td></tr>
+</table>
+
+<h2>2. Background</h2>
+<p>
+SGLang resolves server arguments in a pipeline before any worker starts. Three
+stages matter here, in this order (python/sglang/srt/arg_groups/pipeline.py:280
+and :297):
+</p>
+<ol>
+<li><b>Model overrides.</b> <i>handle_model_specific_adjustments</i> runs every
+provider registered for the checkpoint's architecture. A provider receives
+(server_args, hf_config), reads through a live <i>resolving_view</i>, and returns
+a {field: value} dict of declarations. It never writes server_args.</li>
+<li><b>Attention-backend compatibility.</b>
+<i>handle_attention_backend_compatibility</i> runs a chain of post-process passes
+over the state the overrides left behind. One of them,
+<i>_attention_backend_default</i>, fills attention_backend from
+<i>get_default_attn_backend</i> &#8212; but only when nothing has set it yet.</li>
+<li>The remaining hooks (KV cache, memory, CUDA graph) resolve on top.</li>
+</ol>
+<p>
+Because stage 2's default fill is conditional, a model override that sets
+attention_backend preempts the generic selection entirely. That is the point of
+a model override, and also the way this bug entered.
+</p>
+<p>Two more concepts the rest of this page uses:</p>
+<ul>
+<li><b>device_sm</b> is the platform fact <i>major * 10 + minor</i> of the CUDA
+compute capability (python/sglang/srt/utils/device.py:922). Ampere data-center is
+80, Ampere consumer 86, Ada 89, Hopper 90, Blackwell 100/103, consumer Blackwell
+120. A range test of <b>80 &lt;= device_sm &lt; 100</b> therefore covers Ampere,
+Ada <b>and Hopper</b>.</li>
+<li><b>--kv-cache-dtype</b> selects the storage dtype of the KV pool. The declared
+choices are auto, fp8_e5m2, fp8_e4m3, mxfp8, bf16, bfloat16, int8, nvfp4,
+fp4_mx_block16, fp4_e4m3_block16
+(python/sglang/srt/arg_groups/choices.py:74). Of these, fp8_e4m3 and fp8_e5m2 are
+the two that hand an attention backend raw FP8 pages with no earlier hardware
+gate. mxfp8 is already refused outside SM90/SM100+
+(python/sglang/srt/arg_groups/kv_cache_hook.py:116), nvfp4 outside Blackwell
+(:257), fp4_e4m3_block16 outside the Qwen4-Exp QSA backend (:236), and int8
+exists only as the packed DSA record.</li>
+</ul>
+<p>
+The fa3 backend in SGLang is the sgl-kernel FlashAttention build. It compiles for
+SM80 and up, and it casts Q to the KV pool's dtype so the main matmul is a
+same-dtype MMA. Below SM90 the kernel has no FP8 MMA path, so it rejects the
+dtype at launch:
+</p>
+<pre>RuntimeError: FlashAttention on Ampere/Ada cards only supports fp16 and bf16 data type</pre>
+<p>
+The exception is raised inside the forward, after the server reports "ready", so
+it surfaces as a dead scheduler on the first request rather than as a startup
+error.
+</p>
+
+<h2>3. Root cause / motivation</h2>
+<p>
+python/sglang/srt/arg_groups/model_overrides/olmo2.py and
+python/sglang/srt/arg_groups/model_overrides/exaone.py carried the same
+three-arm ladder, keyed on hardware only:
+</p>
+<ul>
+<li>SM100 (Blackwell) &#8594; trtllm_mha</li>
+<li>80 &lt;= device_sm &lt; 100 &#8594; fa3</li>
+<li>anything else &#8594; triton</li>
+</ul>
+<p>
+The second arm is the problem. It is true for SM80, SM86, SM89 <b>and</b> SM90,
+so it hands fa3 an FP8 KV cache on three generations that cannot read one. The
+first arm is correct, and so is the third.
+</p>
+<p>Three facts establish that the override, not the generic path, is responsible:</p>
+<ul>
+<li><i>get_default_attn_backend</i>
+(python/sglang/srt/arg_groups/model_override_base.py:424 after this change, :407
+before it) selects fa3 for an MHA model only under
+<i>get_platform().is_sail or get_platform().is_hopper_with_cuda_12_3</i>, i.e.
+SAIL or SM90 with CUDA &gt;= 12.3. On Ampere and Ada it falls to flashinfer when
+FlashInfer is importable and the head dims fit, else triton. <b>Had the override
+not preempted stage 2, the launch would never have reached fa3.</b> This matches
+the issue's own observation that Qwen3, which registers no override, serves the
+same configuration.</li>
+<li>The tree already encodes "fa3 cannot take this KV cache dtype" as a
+post-process pass, <i>_attention_backend_fa3_fp8_fallback</i>
+(python/sglang/srt/arg_groups/overrides.py:1644), which demotes a resolved fa3 +
+fp8_e5m2 pair to triton with a warning. It runs after the model overrides, so
+--kv-cache-dtype fp8_e5m2 was in fact already corrected for OLMo-2 and Exaone4.
+The uncovered case was fp8_e4m3 below SM90.</li>
+<li>The same shape appears for SAIL in
+<i>_sail_flashmla_fp8_kv_cache_fallback</i>
+(python/sglang/srt/arg_groups/platform_hook.py:433), which tests
+<i>view.kv_cache_dtype not in ("fp8_e4m3", "fp8_e5m2")</i> &#8212; the same
+two-element set this change uses.</li>
+</ul>
+<p>
+fa3 on SM90 does read an fp8_e4m3 KV cache; that is why Hopper is the default FP8
+serving target and why <i>fa4_casts_fp8_kv</i>
+(python/sglang/srt/mem_cache/kv_cache_dtype.py:52) is written against
+<i>device_capability[0] == 9</i>. The fix must therefore key on SM90, not on "not
+Blackwell".
+</p>
+
+<h2>4. Code walkthrough &#8212; before</h2>
+<p>python/sglang/srt/arg_groups/model_overrides/olmo2.py:19 on main:</p>
+<pre>    if cfg.attention_backend is None:
+        if get_platform().is_cuda and get_platform().is_sm100:
+            overrides["attention_backend"] = "trtllm_mha"
+        elif get_platform().is_cuda and 80 &lt;= get_platform().device_sm &lt; 100:
+            # Problem: true for SM80/86/89 as well as SM90, and nothing here
+            # reads cfg.kv_cache_dtype.
+            overrides["attention_backend"] = "fa3"
+        else:
+            overrides["attention_backend"] = "triton"</pre>
+
+<p>python/sglang/srt/arg_groups/model_overrides/exaone.py:24 on main, inside
+<i>if hf_config.sliding_window_pattern is not None:</i></p>
+<pre>        if resolving_view(server_args).attention_backend is None:
+            if get_platform().is_cuda and get_platform().is_sm100:
+                overrides["attention_backend"] = "trtllm_mha"
+            elif get_platform().is_cuda and 80 &lt;= get_platform().device_sm &lt; 100:
+                # Same ladder, same blind spot.
+                overrides["attention_backend"] = "fa3"
+            else:
+                overrides["attention_backend"] = "triton"</pre>
+
+<p>The generic default these two preempt,
+python/sglang/srt/arg_groups/model_override_base.py:441 on main:</p>
+<pre>        if (
+            get_platform().is_sail or get_platform().is_hopper_with_cuda_12_3
+        ) and is_no_spec_infer_or_topk_one(resolved_view(server_args)):
+            return "fa3"</pre>
+<p>
+Note <i>is_hopper_with_cuda_12_3</i>: the generic path reaches fa3 on compute
+capability major 9 only.
+</p>
+
+<h2>5. Code walkthrough &#8212; after</h2>
+<p>
+A single predicate carries the hardware fact, placed with the other
+backend-capability helpers in the module both override files already import from.
+python/sglang/srt/arg_groups/model_override_base.py:407:
+</p>
+<pre># The two --kv-cache-dtype choices that store raw FP8 pages; mxfp8 and the fp4
+# recipes are refused earlier by the kv-cache hooks.
+_FP8_KV_CACHE_DTYPES = ("fp8_e4m3", "fp8_e5m2")
+
+
+def fa3_serves_kv_cache_dtype(kv_cache_dtype: str) -&gt; bool:
+    """Whether fa3 on this GPU reads a KV cache of this dtype.
+
+    FP8 pages need SM90: the FlashAttention build below it takes fp16/bf16 Q/K
+    only and aborts on the first forward with "FlashAttention on Ampere/Ada
+    cards only supports fp16 and bf16 data type". SM90 itself reads e4m3 only,
+    and `_attention_backend_fa3_fp8_fallback` drops a resolved fa3 + e5m2 pair
+    to triton after the model overrides run.
+    """
+    return kv_cache_dtype not in _FP8_KV_CACHE_DTYPES or get_platform().device_sm &gt;= 90</pre>
+
+<p>Decisions behind that body:</p>
+<ul>
+<li><b>device_sm &gt;= 90, not "not is_sm100".</b> The affected range is exactly
+SM80 through SM89. Writing the bound as 90 keeps Hopper on fa3, which is the
+configuration FP8 KV is normally deployed on; a "not Blackwell" test would have
+demoted Hopper and cost real throughput.</li>
+<li><b>device_sm, not is_sm90.</b> The call sites already branch on device_sm, and
+<i>is_sm90_supported()</i> additionally requires CUDA &gt;= 12.3. Mixing the two
+facts inside one ladder would make SM90 with CUDA 12.1 take the fa3 arm from the
+range test while the predicate said no, which reads as a contradiction.</li>
+<li><b>Two dtypes, named explicitly.</b> This is the set
+<i>_sail_flashmla_fp8_kv_cache_fallback</i> uses. The other quantized choices have
+their own earlier gates (see Background), so widening the tuple here would add
+dead conditions rather than coverage.</li>
+<li><b>A predicate, not a second fallback pass.</b> The brief for this change was
+to fix the two ladders. A shared predicate keeps the new fact in one place while
+leaving the ladders' own structure &#8212; and their existing
+<i>else: "triton"</i> &#8212; untouched.</li>
+</ul>
+
+<p>python/sglang/srt/arg_groups/model_overrides/olmo2.py:20:</p>
+<pre>    if cfg.attention_backend is None:
+        if get_platform().is_cuda and get_platform().is_sm100:
+            overrides["attention_backend"] = "trtllm_mha"
+        elif (
+            get_platform().is_cuda
+            and 80 &lt;= get_platform().device_sm &lt; 100
+            and fa3_serves_kv_cache_dtype(cfg.kv_cache_dtype)
+        ):
+            overrides["attention_backend"] = "fa3"
+        else:
+            overrides["attention_backend"] = "triton"</pre>
+<p>
+The new conjunct is added to the fa3 arm rather than to the <i>if</i> above it, so
+a rejected FP8 configuration falls through to the ladder's own <i>else</i> and
+lands on triton. That is the same backend
+<i>_attention_backend_fa3_fp8_fallback</i> chooses for fa3 + FP8, and the Triton
+attention kernels read an fp8_e4m3 pool directly
+(python/sglang/kernels/ops/attention/extend_attention.py:1044).
+</p>
+
+<p>python/sglang/srt/arg_groups/model_overrides/exaone.py:26:</p>
+<pre>        if cfg.attention_backend is None:
+            if get_platform().is_cuda and get_platform().is_sm100:
+                overrides["attention_backend"] = "trtllm_mha"
+            elif (
+                get_platform().is_cuda
+                and 80 &lt;= get_platform().device_sm &lt; 100
+                and fa3_serves_kv_cache_dtype(cfg.kv_cache_dtype)
+            ):
+                overrides["attention_backend"] = "fa3"
+            else:
+                overrides["attention_backend"] = "triton"</pre>
+<p>
+Exaone4 also gained <i>cfg = resolving_view(server_args)</i> at the top of
+<i>_exaone_overrides</i>
+(python/sglang/srt/arg_groups/model_overrides/exaone.py:18) so both the backend
+read and the KV dtype read go through one view, matching every other override
+module. <i>resolving_view</i> returns a live view, so hoisting it changes nothing
+about what is read.
+</p>
+
+<h2>6. Flowcharts</h2>
+
+<h3>6.1 Resolution path a bare OLMo-2 launch takes</h3>
+
+<table border=1 cellspacing=0 cellpadding=6 width="100%">
+<tr><td align="center" bgcolor="#eef3f8"><b>launch: --kv-cache-dtype fp8_e4m3, no --attention-backend</b></td></tr>
+<tr><td align="center">&#8595;</td></tr>
+<tr><td align="center" bgcolor="#e4ecf4">stage 1: handle_model_specific_adjustments (pipeline.py:280)</td></tr>
+<tr><td align="center">&#8595;</td></tr>
+<tr><td align="center" bgcolor="#eef3f8">did a provider declare attention_backend?</td></tr>
+<tr><td align="center">
+  <table border=1 cellspacing=0 cellpadding=6 width="100%">
+  <tr>
+    <td width="50%" align="center" bgcolor="#eaf6ee">
+      <b>no (Qwen3)</b><br>&#8595;<br>
+      stage 2: _attention_backend_default &#8594; get_default_attn_backend
+      (pipeline.py:297)<br>&#8595;<br>
+      SAIL or hopper_with_cuda_12_3 &#8594; fa3;<br>
+      otherwise flashinfer, else triton
+    </td>
+    <td width="50%" align="center" bgcolor="#fdeeee">
+      <b>yes (Olmo2, Exaone4)</b><br>&#8595;<br>
+      ladder: 80 &lt;= device_sm &lt; 100 &#8594; fa3,<br>
+      KV dtype unread <b>(the bug)</b><br>&#8595;<br>
+      stage 2 is skipped entirely
+    </td>
+  </tr>
+  </table>
+</td></tr>
+<tr><td align="center">&#8595;</td></tr>
+<tr><td align="center" bgcolor="#e4ecf4">_attention_backend_fa3_fp8_fallback (overrides.py:1644)</td></tr>
+<tr><td align="center">&#8595;</td></tr>
+<tr><td align="center" bgcolor="#eef3f8">fa3 and kv_cache_dtype == fp8_e5m2? &#160;&#160; yes &#8594; triton &#160;&#160; no &#8594; keep</td></tr>
+<tr><td align="center">&#8595;</td></tr>
+<tr><td align="center" bgcolor="#e4ecf4"><b>workers start</b></td></tr>
+</table>
+
+<p><b>Figure 1.</b> Where the two overrides sit in argument resolution, and which
+later pass could still correct them. The red-shaded column is the path the
+issue's configuration took.</p>
+
+<p>
+Reading it: the architecture decides whether stage 1 declares a backend. If it
+does, the right-hand column skips <i>get_default_attn_backend</i> entirely, which
+is why an override's ladder is the only hardware check that runs for OLMo-2 and
+Exaone4. The one safety net downstream,
+<i>_attention_backend_fa3_fp8_fallback</i>, tests fp8_e5m2 only &#8212; so an
+fp8_e4m3 cache on an Ampere card reached "workers start" with fa3 selected, and
+died on the first forward. Qwen3 takes the left-hand column, lands on flashinfer
+or triton, and serves, which is the asymmetry the issue reports.
+</p>
+
+<p>Mermaid source for Figure 1, so the diagram is reproducible:</p>
+<pre>flowchart TD
+    A["launch: --kv-cache-dtype fp8_e4m3&lt;br/&gt;no --attention-backend"] --&gt; B["pipeline.py:280&lt;br/&gt;handle_model_specific_adjustments"]
+    B --&gt; C{"provider registered&lt;br/&gt;for this architecture?"}
+    C --&gt;|"no (Qwen3)"| E
+    C --&gt;|"yes (Olmo2, Exaone4)"| D["_olmo2_overrides / _exaone_overrides&lt;br/&gt;backend ladder"]
+    D --&gt; D1{"attention_backend&lt;br/&gt;declared?"}
+    D1 --&gt;|yes| F
+    D1 --&gt;|no| E
+    E["pipeline.py:297&lt;br/&gt;_attention_backend_default&lt;br/&gt;-&gt; get_default_attn_backend"] --&gt; E1{"SAIL or&lt;br/&gt;is_hopper_with_cuda_12_3?"}
+    E1 --&gt;|yes| E2["fa3"]
+    E1 --&gt;|no| E3["flashinfer, else triton"]
+    E2 --&gt; F
+    E3 --&gt; F
+    F["_attention_backend_fa3_fp8_fallback&lt;br/&gt;overrides.py:1644"] --&gt; G{"fa3 and&lt;br/&gt;kv_cache_dtype == fp8_e5m2?"}
+    G --&gt;|yes| H["triton"]
+    G --&gt;|no| I["keep the resolved backend"]
+    H --&gt; J["workers start"]
+    I --&gt; J</pre>
+
+<h3>6.2 Backend ladder decision table, before and after</h3>
+
+<table border=1 cellspacing=0 cellpadding=5 width="100%">
+<tr bgcolor="#e4ecf4">
+  <td><b>device_sm</b></td>
+  <td><b>kv_cache_dtype</b></td>
+  <td><b>before</b></td>
+  <td><b>after</b></td>
+  <td><b>moved?</b></td>
+</tr>
+<tr><td>80 / 86 / 89</td><td>auto or bf16</td><td>fa3</td><td>fa3</td><td>no</td></tr>
+<tr bgcolor="#fdeeee"><td>80 / 86 / 89</td><td>fp8_e4m3</td><td><b>fa3 &#8594; RuntimeError</b></td><td><b>triton</b></td><td><b>yes</b></td></tr>
+<tr bgcolor="#fdeeee"><td>80 / 86 / 89</td><td>fp8_e5m2</td><td>fa3, demoted to triton one stage later</td><td><b>triton</b></td><td>decided earlier</td></tr>
+<tr><td>90 (Hopper)</td><td>fp8_e4m3</td><td>fa3</td><td>fa3</td><td>no</td></tr>
+<tr><td>90 (Hopper)</td><td>auto or bf16</td><td>fa3</td><td>fa3</td><td>no</td></tr>
+<tr><td>100 (Blackwell)</td><td>any</td><td>trtllm_mha</td><td>trtllm_mha</td><td>no</td></tr>
+<tr><td>120 or non-CUDA</td><td>any</td><td>triton</td><td>triton</td><td>no</td></tr>
+<tr><td>below 80</td><td>any</td><td>triton</td><td>triton</td><td>no</td></tr>
+</table>
+
+<p><b>Figure 2.</b> The full decision table of the OLMo-2 and Exaone4 ladder,
+before and after, as (SM range &#215; KV cache dtype) &#8594; backend.</p>
+
+<p>
+Reading it: only the two FP8-below-SM90 rows move. Everything else &#8212; bf16 on
+Ampere, every dtype on Hopper, Blackwell, consumer Blackwell, non-CUDA devices and
+pre-Ampere cards &#8212; resolves to exactly the backend it resolved to before.
+The fp8_e5m2 row moved in effect already, because
+<i>_attention_backend_fa3_fp8_fallback</i> demoted it one stage later; after this
+change it is decided in the ladder, so the warning that fires is no longer needed
+for these two families. The fp8_e4m3 row is the one the issue filed: previously
+the only row that reached a crash.
+</p>
+
+<p>Mermaid source for Figure 2, so the diagram is reproducible:</p>
+<pre>flowchart LR
+    subgraph BEFORE["before: hardware only"]
+        direction TB
+        B1["device_sm 80 / 86 / 89&lt;br/&gt;kv auto or bf16"] --&gt; BF3["fa3"]
+        B2["device_sm 80 / 86 / 89&lt;br/&gt;kv fp8_e4m3"] --&gt; BF3
+        B3["device_sm 80 / 86 / 89&lt;br/&gt;kv fp8_e5m2"] --&gt; BF3
+        B4["device_sm 90&lt;br/&gt;kv fp8_e4m3"] --&gt; BF3
+        B5["device_sm 100&lt;br/&gt;any kv"] --&gt; BTR["trtllm_mha"]
+        B6["device_sm 120 or non-CUDA&lt;br/&gt;any kv"] --&gt; BTN["triton"]
+        BF3 --&gt; BX["SM8x + FP8:&lt;br/&gt;RuntimeError on first forward"]
+    end
+    subgraph AFTER["after: hardware and KV dtype"]
+        direction TB
+        A1["device_sm 80 / 86 / 89&lt;br/&gt;kv auto or bf16"] --&gt; AF3["fa3"]
+        A2["device_sm 80 / 86 / 89&lt;br/&gt;kv fp8_e4m3"] --&gt; ATN["triton"]
+        A3["device_sm 80 / 86 / 89&lt;br/&gt;kv fp8_e5m2"] --&gt; ATN
+        A4["device_sm 90&lt;br/&gt;kv fp8_e4m3"] --&gt; AF3
+        A5["device_sm 100&lt;br/&gt;any kv"] --&gt; ATR["trtllm_mha"]
+        A6["device_sm 120 or non-CUDA&lt;br/&gt;any kv"] --&gt; ATN
+    end</pre>
+
+<h2>7. Behavioural contract</h2>
+<p>What callers may rely on after this change:</p>
+<ul>
+<li>For Olmo2ForCausalLM, and for the Exaone families with a sliding-window
+pattern, a launch that sets no --attention-backend and asks for --kv-cache-dtype
+fp8_e4m3 or fp8_e5m2 resolves attention_backend to triton on compute capability
+8.0 through 8.9.</li>
+<li>Hopper (compute capability 9.0) keeps fa3 for every KV cache dtype it accepted
+before, including fp8_e4m3.</li>
+<li>Blackwell keeps trtllm_mha, consumer Blackwell and non-CUDA devices keep
+triton, for every KV cache dtype.</li>
+<li>An explicit --attention-backend fa3 is still honoured. These overrides only
+fill an unset field; the issue's own workaround (--attention-backend triton)
+worked for the same reason.</li>
+<li><i>fa3_serves_kv_cache_dtype</i> is importable from
+sglang.srt.arg_groups.model_override_base and takes the --kv-cache-dtype string,
+reading the current GPU through get_platform().</li>
+</ul>
+<p>Intentionally left unchanged:</p>
+<ul>
+<li><i>get_default_attn_backend</i> and
+<i>_attention_backend_fa3_fp8_fallback</i>. The generic path never selected fa3
+below SM90 in the first place, and the fp8_e5m2 fallback still guards every other
+family and every explicit --attention-backend fa3.</li>
+<li>The other override providers that can still select fa3 below SM90 without
+reading the KV cache dtype. They are listed under Risk and are out of scope for
+this change.</li>
+<li>The "80 &lt;=" lower bound of both ladders. A pre-Ampere CUDA device still
+takes the <i>else</i> arm and lands on triton.</li>
+<li>auto is treated as a non-FP8 dtype here. See Risk.</li>
+</ul>
+
+<h2>8. Testing and verification</h2>
+<p>
+Added: <i>TestFa3Fp8KvCacheBackendLadders</i> in
+test/registered/unit/test_model_overrides.py:2736. It calls
+<i>_olmo2_overrides</i> and <i>_exaone_overrides</i> directly with a
+SimpleNamespace config and a stub hf_config, inside <i>override_platform(...)</i>,
+and asserts the resolved attention_backend across six (SM, KV dtype) rows:
+(80, auto) &#8594; fa3, (86, bfloat16) &#8594; fa3, (89, fp8_e4m3) &#8594; triton,
+(86, fp8_e5m2) &#8594; triton, (90, fp8_e4m3) &#8594; fa3,
+(100, fp8_e4m3) &#8594; trtllm_mha. The last two rows are the non-regression
+guards: Hopper must keep fa3, and the Blackwell arm must still be taken before the
+KV dtype is consulted. The case joins the existing file rather than starting a new
+one, so it inherits that file's
+register_cpu_ci(est_time=12, suite="base-a-test-cpu").
+</p>
+<p>Run by a reviewer:</p>
+<pre>python3 -m pytest test/registered/unit/test_model_overrides.py \
+  -k TestFa3Fp8KvCacheBackendLadders -v</pre>
+<p>What was actually run here:</p>
+<pre>/usr/bin/python3.13 -m compileall -q \
+  python/sglang/srt/arg_groups/model_override_base.py \
+  python/sglang/srt/arg_groups/model_overrides/olmo2.py \
+  python/sglang/srt/arg_groups/model_overrides/exaone.py \
+  test/registered/unit/test_model_overrides.py
+# plus the repo pre-commit suite over the same four files: all hooks pass</pre>
+<p>
+The ladder's truth table was also reproduced in a standalone script that
+re-implements the three arms and the predicate without importing sglang, to
+confirm the six expected rows and that SM75 and SM120 keep triton.
+</p>
+<p><b>What was not run, and why.</b> The sandbox has no GPU and sglang is not
+installed and cannot be installed there, so:</p>
+<ul>
+<li><i>TestFa3Fp8KvCacheBackendLadders</i> is <b>unrun</b>. It imports
+sglang.srt.arg_groups.model_overrides, which the sandbox cannot provide. It is
+written against the conventions of the sibling cases in the same file
+(TestBeamMoeRunnerDefaults, test_inkling2_mxfp8_kv_on_sm90) but it has not
+executed once.</li>
+<li>The per-admission-criteria step "verify the case fails on the pre-fix code"
+was done by reasoning and by the standalone truth-table script, not by running the
+test against main.</li>
+<li>No server was launched, so the original RuntimeError was not reproduced and
+the fixed configuration was not served end to end.</li>
+</ul>
+<p>A reviewer with an A100, L40S or RTX 4090 should run:</p>
+<pre>python3 -m sglang.launch_server --model-path allenai/OLMo-2-1124-7B-Instruct \
+  --kv-cache-dtype fp8_e4m3 --port 30000
+# then one completion request; the log must report
+# "Attention backend not specified" resolving to triton, and the request must
+# return instead of killing the scheduler.</pre>
+<p>
+No accuracy or performance number is quoted anywhere in this document, because
+none was measured. TODO: measure OLMo-2 FP8-KV throughput on triton versus an
+explicit flashinfer backend on an A100 before recommending either in the cookbook.
+</p>
+
+<h2>9. Risk, blast radius and rollback</h2>
+<p>
+Affected hardware: NVIDIA compute capability 8.0-8.9 (A100, A30, A10, RTX 30xx,
+L4, L40S, RTX 40xx) only, and only for Olmo2ForCausalLM and the Exaone families
+with sliding_window_pattern, and only when --attention-backend is unset and
+--kv-cache-dtype is an FP8 variant. Every other combination resolves identically.
+Hopper, Blackwell, ROCm, XPU, NPU and CPU are untouched.
+</p>
+<p>Residual risk:</p>
+<ul>
+<li><b>--kv-cache-dtype auto can still resolve to FP8.</b> When the checkpoint's
+quantization config carries kv_cache_quant_algo == "FP8",
+<i>configure_kv_cache_dtype</i>
+(python/sglang/srt/mem_cache/kv_cache_dtype.py:100) builds an fp8_e4m3 pool from
+auto. The override runs long before that, sees the string auto, and keeps fa3. An
+FP8-KV OLMo-2 checkpoint on an Ampere card would still crash the same way. Fixing
+that needs the quantization config at model-override time and is a larger change
+than this issue asks for.</li>
+<li><b>Other override providers carry the same blind spot</b> and are deliberately
+not touched here:
+<ul>
+<li>python/sglang/srt/arg_groups/model_overrides/minimax_m3.py:119 &#8212; the
+MiniMax-M3.1 NVFP4 path selects fa3 under
+<i>not get_platform().is_blackwell</i>, which includes SM80-89.</li>
+<li>python/sglang/srt/arg_groups/model_overrides/minimax_m3.py:101 &#8212; the same
+<i>"trtllm_mha" if is_blackwell else "fa3"</i> shape for
+speculative_draft_attention_backend.</li>
+<li>python/sglang/srt/arg_groups/model_overrides/iquest_q1.py:43 &#8212; IQuest Q1
+forces fa3 on every SM, and rejects any other backend, because it reads its
+attention sink out of the FA3 softmax LSE. An FP8 KV cache there needs a
+validation error, not a fallback.</li>
+<li>python/sglang/srt/arg_groups/model_overrides/minicpm.py:30 &#8212; maps
+minicpm_flashattn to <i>"fa4" if is_blackwell else "fa3"</i> under
+SGLANG_MINICPM_FORCE_DENSE. Narrower, since the user named the backend.</li>
+</ul>
+Checked and <b>not</b> affected, because they gate on is_sm90: gpt_oss.py:28,
+llama4.py:26, flint.py:59, and the Hopper arm of minimax_m3.py:217.</li>
+<li>The predicate reads get_platform().device_sm, which answers from NVML for
+device 0 before torch.cuda is initialized. With --base-gpu-id pointing at a
+different architecture, this reports the wrong capability &#8212; a pre-existing
+property of both ladders' range test, not something this change introduces.</li>
+</ul>
+<p>
+Rollback: revert the commit. The change is three small edits plus one test class;
+reverting the predicate and the two <i>and fa3_serves_kv_cache_dtype(...)</i>
+conjuncts restores the previous behaviour exactly.
+</p>
+
+<h2>10. References</h2>
+<ul>
+<li>Upstream issue: sgl-project/sglang#59545 &#8212;
+https://github.com/sgl-project/sglang/issues/59545</li>
+<li>python/sglang/srt/arg_groups/model_overrides/olmo2.py</li>
+<li>python/sglang/srt/arg_groups/model_overrides/exaone.py</li>
+<li>python/sglang/srt/arg_groups/model_override_base.py &#8212;
+fa3_serves_kv_cache_dtype, get_default_attn_backend</li>
+<li>python/sglang/srt/arg_groups/overrides.py:1644 &#8212;
+_attention_backend_fa3_fp8_fallback, the existing "fa3 cannot take this KV dtype"
+precedent</li>
+<li>python/sglang/srt/arg_groups/platform_hook.py:433 &#8212;
+_sail_flashmla_fp8_kv_cache_fallback, source of the two-element FP8 set</li>
+<li>python/sglang/srt/arg_groups/kv_cache_hook.py &#8212; the mxfp8, nvfp4 and
+fp4_e4m3_block16 hardware gates</li>
+<li>python/sglang/srt/arg_groups/choices.py:74 &#8212;
+BUILT_IN_KV_CACHE_DTYPES</li>
+<li>python/sglang/srt/mem_cache/kv_cache_dtype.py &#8212; fa4_casts_fp8_kv,
+configure_kv_cache_dtype</li>
+<li>test/registered/unit/test_model_overrides.py</li>
+<li>Repo rules followed: .claude/rules/comment-style.md,
+.claude/rules/general-code-style.md, .claude/rules/unit-test-admission.md,
+.claude/skills/write-sglang-test/SKILL.md, test/registered/unit/README.md</li>
+</ul>
+
+</div></body>
+</html>

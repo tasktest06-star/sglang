@@ -404,6 +404,23 @@ def flashinfer_fa2_serves_head_dims(model_config) -> bool:
     )
 
 
+# The two --kv-cache-dtype choices that store raw FP8 pages; mxfp8 and the fp4
+# recipes are refused earlier by the kv-cache hooks.
+_FP8_KV_CACHE_DTYPES = ("fp8_e4m3", "fp8_e5m2")
+
+
+def fa3_serves_kv_cache_dtype(kv_cache_dtype: str) -> bool:
+    """Whether fa3 on this GPU reads a KV cache of this dtype.
+
+    FP8 pages need SM90: the FlashAttention build below it takes fp16/bf16 Q/K
+    only and aborts on the first forward with "FlashAttention on Ampere/Ada
+    cards only supports fp16 and bf16 data type". SM90 itself reads e4m3 only,
+    and `_attention_backend_fa3_fp8_fallback` drops a resolved fa3 + e5m2 pair
+    to triton after the model overrides run.
+    """
+    return kv_cache_dtype not in _FP8_KV_CACHE_DTYPES or get_platform().device_sm >= 90
+
+
 def get_default_attn_backend(server_args: Any, use_mla_backend: bool, model_config):
     """
     Auto select the fastest attention backend.
