@@ -1,7 +1,9 @@
 ---
 title: "Transformers Fallback in SGLang"
 ---
-`sglang` can fall back to using models that are available in `transformers`. This works for most decoder-style language models, including multimodal (vision-language), MoE, embedding, and sequence-classification models.
+`sglang` can fall back to using models that are available in `transformers`. This works for most decoder-style language models, including multimodal (vision-language), MoE, and embedding models.
+
+Sequence-classification and reward checkpoints are **not** supported by this fallback. The backend has no classification head, so the trained `score.*` / `classifier.*` weights cannot be loaded. Serving such a checkpoint now fails at startup with an error naming the architecture; see [issue #59464](https://github.com/sgl-project/sglang/issues/59464) for the head support work. Use an SGLang-native implementation instead (`Qwen2ForSequenceClassification`, `Qwen3ForSequenceClassification`, `LlamaForSequenceClassification`, `Gemma2ForSequenceClassification`, `BertForSequenceClassification`, `XLMRobertaForSequenceClassification`, `Mistral3ForSequenceClassification`, `Qwen2ForRewardModel`, `Qwen3ForRewardModel`, `InternLM2ForRewardModel`).
 
 ## Example launch Command
 
